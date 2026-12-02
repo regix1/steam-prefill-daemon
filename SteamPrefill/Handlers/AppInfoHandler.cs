@@ -11,7 +11,9 @@
         private readonly Func<List<uint>, Task<PICSTokensCallback>> _requestAccessTokensAsync;
         private readonly Func<List<PICSRequest>, Task<AsyncJobMultiple<PICSProductInfoCallback>.ResultSet>> _requestProductsAsync;
 
-        private static readonly TimeSpan MetadataRequestTimeout = TimeSpan.FromSeconds(45);
+        // Shorter than the account chain's 45 second request timer (Steam3Session), so a request Steam never answers
+        // ends here as a TimeoutException before the chain's timer reports the session lost.
+        private static readonly TimeSpan MetadataRequestTimeout = TimeSpan.FromSeconds(40);
 
         private List<CPlayer_GetOwnedGames_Response.Game> _recentlyPlayed;
 
@@ -19,6 +21,17 @@
         /// A dictionary of all app metadata currently retrieved from Steam
         /// </summary>
         internal ConcurrentDictionary<uint, AppInfo> LoadedAppInfos { get; } = new ConcurrentDictionary<uint, AppInfo>();
+
+        /// <summary>
+        /// Guards every read and write of an <see cref="AppInfo.Depots"/> list, which is a plain list the DLC merge
+        /// rewrites, plus clearing <see cref="LoadedAppInfos"/> and the counts <c>SteamManager</c> checks before a clear.
+        /// Adds, removes and lookups in <see cref="LoadedAppInfos"/> take no lock, as the dictionary is concurrent.
+        /// A holder never awaits a Steam request, a manifest download or a chunk download, because a cache check
+        /// sends its own metadata requests and would wait for the holder's whole fetch.  The one exception is the
+        /// rare lookup in the DLC merge of <see cref="FetchDlcAppInfoAsync"/>.  Take <c>SteamManager</c>'s
+        /// preparation lock first when both are needed, and never wait on it while holding this one.
+        /// </summary>
+        internal SemaphoreSlim AppDetailsLock { get; } = new(1, 1);
 
         public AppInfoHandler(IAnsiConsole ansiConsole, Steam3Session steam3Session, LicenseManager licenseManager)
             : this(ansiConsole,
@@ -95,12 +108,40 @@
             });
         }
 
-        private async Task BulkLoadAppInfoAsync(List<uint> appIds, CancellationToken cancellationToken)
+        /// <summary>
+        /// Fetches the apps from Steam again and puts each in <see cref="LoadedAppInfos"/> only once it holds its DLC
+        /// depots, replacing the copy loaded earlier.  A load running beside this one therefore reads either that
+        /// earlier copy or the fresh one, and never a game without its DLC depots.
+        /// </summary>
+        public virtual async Task RefreshAppsAsync(List<uint> appIds, CancellationToken cancellationToken)
+        {
+            var fresh = await BulkLoadAppInfoAsync(appIds, cancellationToken, refresh: true);
+            await BulkLoadAppInfoAsync(fresh.Values.SelectMany(e => e.DlcAppIds).ToList(), cancellationToken);
+
+            await AppDetailsLock.WaitAsync(cancellationToken);
+            try
+            {
+                foreach (var app in fresh.Values.Where(e => e.Type == AppType.Game))
+                {
+                    await MergeDlcDepotsAsync(app, cancellationToken);
+                }
+            }
+            finally { AppDetailsLock.Release(); }
+
+            foreach (var app in fresh.Values)
+            {
+                LoadedAppInfos[app.AppId] = app;
+            }
+        }
+
+        /// <returns>The apps Steam answered for.  With refresh set, every requested app is fetched, also one already
+        /// loaded, and the answers are returned without being stored.</returns>
+        private async Task<Dictionary<uint, AppInfo>> BulkLoadAppInfoAsync(List<uint> appIds, CancellationToken cancellationToken, bool refresh = false)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var initialAppIdLoadTimer = Stopwatch.StartNew();
 
-            var filteredAppIds = appIds.Where(e => !LoadedAppInfos.ContainsKey(e))
+            var filteredAppIds = appIds.Where(e => refresh || !LoadedAppInfos.ContainsKey(e))
                                                 .Where(e => _licenseManager.AccountHasAppAccess(e))
                                                 .Distinct()
                                                 .ToList();
@@ -110,14 +151,15 @@
             var batches = filteredAppIds.Chunk(batchSize).ToList();
 
             // Breaking the request into smaller batches that complete faster
-            var batchJobs = new List<Task>();
+            var batchJobs = new List<Task<Dictionary<uint, AppInfo>>>();
             foreach (var batch in batches)
             {
-                batchJobs.Add(AppInfoRequestAsync(batch.ToList(), cancellationToken));
+                batchJobs.Add(AppInfoRequestAsync(batch.ToList(), cancellationToken, store: !refresh));
             }
 
-            await Task.WhenAll(batchJobs);
+            var answered = await Task.WhenAll(batchJobs);
             _ansiConsole.LogMarkupVerbose($"Loaded metadata for {Magenta(filteredAppIds.Count)} apps", initialAppIdLoadTimer);
+            return answered.SelectMany(e => e).ToDictionary(e => e.Key, e => e.Value);
         }
 
         /// <summary>
@@ -125,14 +167,18 @@
         /// than multiple individual requests, as it seems that there is a minimum threshold for how quickly steam will return results.
         /// </summary>
         /// <param name="appIdsToLoad">The list of App Ids to retrieve info for</param>
-        private async Task AppInfoRequestAsync(
+        /// <param name="store">False returns the answers without putting them in <see cref="LoadedAppInfos"/>.</param>
+        /// <returns>The apps Steam answered for, as stored when store is set, so a caller can read them after another caller's InvalidateApps.</returns>
+        private async Task<Dictionary<uint, AppInfo>> AppInfoRequestAsync(
             List<uint> appIdsToLoad,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool store = true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var stored = new Dictionary<uint, AppInfo>();
             if (appIdsToLoad.Empty())
             {
-                return;
+                return stored;
             }
 
             // A dropped Steam connection leaves these PICS jobs pending forever, so both are bounded the
@@ -144,8 +190,7 @@
             try
             {
                 // Some apps will require an additional "access token" in order to retrieve their app metadata
-                var accessTokensResponse = await _steam3Session.RequestAsync(() => _requestAccessTokensAsync(appIdsToLoad), linked.Token)
-                    .WaitAsync(MetadataRequestTimeout, linked.Token);
+                var accessTokensResponse = await SendTimedAsync(() => _requestAccessTokensAsync(appIdsToLoad), linked.Token);
                 var appTokens = accessTokensResponse.AppTokens;
 
                 // Build out the requests
@@ -163,8 +208,7 @@
 
                 // Finally request the metadata from steam
                 stage = "product-details";
-                resultSet = await _steam3Session.RequestAsync(() => _requestProductsAsync(requests), linked.Token)
-                    .WaitAsync(MetadataRequestTimeout, linked.Token);
+                resultSet = await SendTimedAsync(() => _requestProductsAsync(requests), linked.Token);
             }
             catch (Exception e) when (e is AsyncJobFailedException or TimeoutException ||
                                       e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
@@ -190,10 +234,39 @@
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 _steam3Session.WhileAuthenticated(
-                    () => LoadedAppInfos.TryAdd(app.ID, new AppInfo(_steam3Session, app.ID, app.KeyValues)),
+                    () => stored[app.ID] = store
+                        ? LoadedAppInfos.GetOrAdd(app.ID, new AppInfo(_steam3Session, app.ID, app.KeyValues))
+                        : new AppInfo(_steam3Session, app.ID, app.KeyValues),
                     cancellationToken);
 
                 app.KeyValues.WriteSteamMetadataToDisk($@"{AppConfig.DebugOutputDir}\AppInfo\AppInfo_{app.ID}.txt");
+            }
+            return stored;
+        }
+
+        /// <summary>
+        /// Sends a request on the account chain and limits it from when the chain sends it, so the time spent queued
+        /// behind other account requests does not count against <see cref="MetadataRequestTimeout"/>.  The limit is
+        /// started inside the chain job and is shorter than the chain's own request timer, so a request Steam never
+        /// answers fails here with a <see cref="TimeoutException"/>.  The chain itself still holds the next account
+        /// job until this request ends.
+        /// </summary>
+        private async Task<T> SendTimedAsync<T>(Func<Task<T>> request, CancellationToken cancellationToken)
+        {
+            using var limit = new CancellationTokenSource();
+            var response = _steam3Session.RequestAsync(() =>
+            {
+                limit.CancelAfter(MetadataRequestTimeout);
+                return request();
+            }, cancellationToken);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
+            try
+            {
+                return await response.WaitAsync(linked.Token);
+            }
+            catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Steam did not answer within {MetadataRequestTimeout.TotalSeconds:0} seconds.");
             }
         }
 
@@ -205,44 +278,67 @@
         /// </summary>
         internal async Task FetchDlcAppInfoAsync(CancellationToken cancellationToken)
         {
-            var dlcAppIds = LoadedAppInfos.Values.SelectMany(e => e.DlcAppIds).ToList();
-            var manifestAppIds = LoadedAppInfos.Values.Where(e => e.Type == AppType.Game)
-                                               .SelectMany(e => e.Depots)
-                                               .Select(e => e.ManifestRequestAppId)
-                                               .ToList();
+            List<uint> idsToLoad;
+            await AppDetailsLock.WaitAsync(cancellationToken);
+            try
+            {
+                var dlcAppIds = LoadedAppInfos.Values.SelectMany(e => e.DlcAppIds).ToList();
+                var manifestAppIds = LoadedAppInfos.Values.Where(e => e.Type == AppType.Game)
+                                                   .SelectMany(e => e.Depots)
+                                                   .Select(e => e.ManifestRequestAppId)
+                                                   .ToList();
+                idsToLoad = manifestAppIds.Union(dlcAppIds).ToList();
+            }
+            finally { AppDetailsLock.Release(); }
 
-            var idsToLoad = manifestAppIds.Union(dlcAppIds).ToList();
+            // Sent outside the lock, so another caller's metadata requests take turns with these on the chain.
             await BulkLoadAppInfoAsync(idsToLoad, cancellationToken);
 
             // Builds out the list of all depots for each game, including depots from all related DLCs
             // DLCs are stored as separate "apps", so their info comes back separately.
-            foreach (var app in LoadedAppInfos.Values.Where(e => e.Type == AppType.Game))
+            await AppDetailsLock.WaitAsync(cancellationToken);
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                foreach (var dlcAppId in app.DlcAppIds)
+                foreach (var app in LoadedAppInfos.Values.Where(e => e.Type == AppType.Game))
                 {
-                    var dlcApp = await GetAppInfoAsync(dlcAppId, cancellationToken);
-                    foreach (var depot in dlcApp.Depots)
-                    {
-                        // The game already lists this depot itself, so there is no parent app to re-point it at.  Leaving
-                        // DlcAppId unset keeps the license check on the base game, which is the package that actually grants
-                        // a depot the game's own record contains.  Ownership of the depot itself is still checked first, in
-                        // DepotHandler.FilterDepotsToDownloadAsync, so an unowned depot never reaches a download.
-                        if (app.Depots.Any(e => e.DepotId == depot.DepotId))
-                        {
-                            continue;
-                        }
-
-                        var attached = new DepotInfo(depot);
-                        attached.AttachToParentApp(app.AppId, dlcAppId);
-                        app.Depots.Add(attached);
-                    }
+                    await MergeDlcDepotsAsync(app, cancellationToken);
                 }
-
-                var distinctDepots = app.Depots.DistinctBy(e => e.DepotId).ToList();
-                app.Depots.Clear();
-                app.Depots.AddRange(distinctDepots);
             }
+            finally { AppDetailsLock.Release(); }
+        }
+
+        /// <summary>
+        /// Adds the depots of the game's DLC apps to the game's own depot list.  The caller holds AppDetailsLock.
+        /// The DLC lookup finds every DLC the caller's bulk load returned.  It sends a request only for one Steam left
+        /// out of that answer, or one another caller's InvalidateApps removed since; that rare request is the one
+        /// Steam request ever awaited while holding AppDetailsLock.
+        /// </summary>
+        private async Task MergeDlcDepotsAsync(AppInfo app, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var dlcAppId in app.DlcAppIds)
+            {
+                var dlcApp = await GetAppInfoAsync(dlcAppId, cancellationToken);
+                foreach (var depot in dlcApp.Depots)
+                {
+                    // The game already lists this depot itself, so there is no parent app to re-point it at.  Leaving
+                    // DlcAppId unset keeps the license check on the base game, which is the package that actually grants
+                    // a depot the game's own record contains.  Ownership of the depot itself is still checked first, in
+                    // DepotHandler.FilterDepotsToDownloadAsync, so an unowned depot never reaches a download.
+                    if (app.Depots.Any(e => e.DepotId == depot.DepotId))
+                    {
+                        continue;
+                    }
+
+                    var attached = new DepotInfo(depot);
+                    attached.AttachToParentApp(app.AppId, dlcAppId);
+                    app.Depots.Add(attached);
+                }
+            }
+
+            var distinctDepots = app.Depots.DistinctBy(e => e.DepotId).ToList();
+            app.Depots.Clear();
+            app.Depots.AddRange(distinctDepots);
         }
 
         #endregion
@@ -256,13 +352,16 @@
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (LoadedAppInfos.ContainsKey(appId))
+            // One read, because another caller's InvalidateApps can remove the app between a check and an index.
+            if (LoadedAppInfos.TryGetValue(appId, out var loaded))
             {
-                return LoadedAppInfos[appId];
+                return loaded;
             }
 
-            await AppInfoRequestAsync(new List<uint> { appId }, cancellationToken);
-            return LoadedAppInfos[appId];
+            // Read from the request's own answer, as another caller's InvalidateApps can remove the app once it is
+            // stored.  An app Steam left out of its answer fails here after the one request.
+            var fetched = await AppInfoRequestAsync(new List<uint> { appId }, cancellationToken);
+            return fetched[appId];
         }
 
         /// <summary>

@@ -20,7 +20,8 @@ internal sealed class PrefillRun
     internal string OperationId => Progress.Snapshot.OperationId;
 
     internal PrefillRun(RunOptions options, RunProgress progress, RequestBudget budget, ItemClaims claims,
-        bool cacheSnapshot = false)
+        bool cacheSnapshot = false, IncrementalPrefillMode mode = IncrementalPrefillMode.Full,
+        string cacheGeneration = AppConfig.DefaultCacheGeneration)
     {
         Options = options;
         CacheSnapshot = cacheSnapshot;
@@ -30,6 +31,8 @@ internal sealed class PrefillRun
         Arguments = new DownloadArguments
         {
             Force = options.Force,
+            Mode = mode,
+            CacheGeneration = cacheGeneration,
             MaxConcurrentRequests = options.MaxConcurrency,
             OperatingSystems = options.OperatingSystems.Select(OperatingSystem.FromValue).ToList()
         };

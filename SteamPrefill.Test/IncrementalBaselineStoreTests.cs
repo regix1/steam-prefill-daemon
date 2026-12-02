@@ -13,14 +13,14 @@ public sealed class IncrementalBaselineStoreTests
         var path = Path.Combine(directory, "state");
         try
         {
-            var store = new IncrementalBaselineStore(path, "generation-one");
-            store.Commit(new[] { CreateManifest(100, 2, ("one", 10), ("two", 20)) });
+            var store = new IncrementalBaselineStore(path);
+            store.Commit(new[] { CreateManifest(100, 2, ("one", 10), ("two", 20)) }, "generation-one");
 
-            var loaded = new IncrementalBaselineStore(path, "generation-one").Get(100);
+            var loaded = new IncrementalBaselineStore(path).Get(100, "generation-one");
             Assert.NotNull(loaded);
             Assert.Equal(2UL, loaded!.ManifestId);
             Assert.Equal(2, loaded.Chunks.Count);
-            Assert.Null(new IncrementalBaselineStore(path, "generation-two").Get(100));
+            Assert.Null(new IncrementalBaselineStore(path).Get(100, "generation-two"));
         }
         finally { Directory.Delete(directory, true); }
     }
@@ -32,16 +32,16 @@ public sealed class IncrementalBaselineStoreTests
         var path = Path.Combine(directory, "state");
         try
         {
-            var original = new IncrementalBaselineStore(path, "one");
-            original.Commit(new[] { CreateManifest(100, 1, ("old", 10)) });
-            var depotPath = Path.Combine(path, "depots", "100.bin");
+            var original = new IncrementalBaselineStore(path);
+            original.Commit(new[] { CreateManifest(100, 1, ("old", 10)) }, "one");
+            var depotPath = Path.Combine(path, "one", "100.bin");
             var bytes = File.ReadAllBytes(depotPath);
-            var failing = new IncrementalBaselineStore(path, "one", (_, _) => throw new IOException("failed"));
+            var failing = new IncrementalBaselineStore(path, (_, _) => throw new IOException("failed"));
 
-            Assert.Throws<IOException>(() => failing.Commit(new[] { CreateManifest(100, 2, ("new", 20)) }));
+            Assert.Throws<IOException>(() => failing.Commit(new[] { CreateManifest(100, 2, ("new", 20)) }, "one"));
             Assert.Equal(bytes, File.ReadAllBytes(depotPath));
-            Assert.Equal(1UL, new IncrementalBaselineStore(path, "one").Get(100)!.ManifestId);
-            Assert.Equal(2, Directory.GetFiles(path, "*", SearchOption.AllDirectories).Length);
+            Assert.Equal(1UL, new IncrementalBaselineStore(path).Get(100, "one")!.ManifestId);
+            Assert.Single(Directory.GetFiles(path, "*", SearchOption.AllDirectories));
         }
         finally { Directory.Delete(directory, true); }
     }
@@ -53,11 +53,12 @@ public sealed class IncrementalBaselineStoreTests
         var path = Path.Combine(directory, "state");
         try
         {
-            var store = new IncrementalBaselineStore(path, "one");
-            store.Commit(new[] { CreateManifest(100, 1, ("old", 10)) });
-            Assert.Equal(1, store.Clear());
+            var store = new IncrementalBaselineStore(path);
+            store.Commit(new[] { CreateManifest(100, 1, ("old", 10)) }, "one");
+            store.Commit(new[] { CreateManifest(200, 1, ("other", 10)) }, "two");
+            Assert.Equal(2, store.Clear());
             Assert.False(Directory.Exists(path));
-            Assert.Null(store.Get(100));
+            Assert.Null(store.Get(100, "one"));
         }
         finally { Directory.Delete(directory, true); }
     }
@@ -69,12 +70,12 @@ public sealed class IncrementalBaselineStoreTests
         var path = Path.Combine(directory, "state");
         try
         {
-            var store = new IncrementalBaselineStore(path, "one");
-            store.Commit(new[] { CreateManifest(100, 1, ("old", 10)) });
-            var depotPath = Path.Combine(path, "depots", "100.bin");
+            var store = new IncrementalBaselineStore(path);
+            store.Commit(new[] { CreateManifest(100, 1, ("old", 10)) }, "one");
+            var depotPath = Path.Combine(path, "one", "100.bin");
             File.WriteAllText(depotPath, "not a protobuf manifest");
 
-            Assert.Null(store.Get(100));
+            Assert.Null(store.Get(100, "one"));
             Assert.False(File.Exists(depotPath));
         }
         finally { Directory.Delete(directory, true); }
@@ -87,22 +88,63 @@ public sealed class IncrementalBaselineStoreTests
         var path = Path.Combine(directory, "state");
         try
         {
-            var store = new IncrementalBaselineStore(path, "one");
+            var store = new IncrementalBaselineStore(path);
             store.Commit(new[]
             {
                 CreateManifest(100, 1, ("old", 10)),
                 CreateManifest(200, 1, ("stable", 20))
-            });
-            var stablePath = Path.Combine(path, "depots", "200.bin");
+            }, "one");
+            var stablePath = Path.Combine(path, "one", "200.bin");
             var bytes = File.ReadAllBytes(stablePath);
             var modified = File.GetLastWriteTimeUtc(stablePath);
 
-            store.Commit(new[] { CreateManifest(100, 2, ("new", 30)) });
+            store.Commit(new[] { CreateManifest(100, 2, ("new", 30)) }, "one");
 
             Assert.Equal(bytes, File.ReadAllBytes(stablePath));
             Assert.Equal(modified, File.GetLastWriteTimeUtc(stablePath));
-            Assert.Equal(2UL, store.Get(100)!.ManifestId);
-            Assert.Equal(1UL, store.Get(200)!.ManifestId);
+            Assert.Equal(2UL, store.Get(100, "one")!.ManifestId);
+            Assert.Equal(1UL, store.Get(200, "one")!.ManifestId);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public void EachGenerationKeepsItsOwnBaselines()
+    {
+        var directory = TemporaryDirectory();
+        var path = Path.Combine(directory, "state");
+        try
+        {
+            var store = new IncrementalBaselineStore(path);
+            store.Commit(new[] { CreateManifest(1, 10, ("one", 10)) }, "a");
+            store.Commit(new[] { CreateManifest(2, 20, ("two", 20)) }, "b");
+
+            Assert.Equal(10UL, store.Get(1, "a")!.ManifestId);
+            Assert.Equal(20UL, store.Get(2, "b")!.ManifestId);
+            Assert.Null(store.Get(1, "b"));
+
+            store.Commit(new[] { CreateManifest(1, 11, ("three", 30)) }, "a");
+
+            Assert.Equal(11UL, store.Get(1, "a")!.ManifestId);
+            Assert.Equal(20UL, store.Get(2, "b")!.ManifestId);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public void BaselineWithAChunkWithoutAnIdIsRemovedAndTreatedAsMissing()
+    {
+        var directory = TemporaryDirectory();
+        var path = Path.Combine(directory, "state");
+        try
+        {
+            var store = new IncrementalBaselineStore(path);
+            store.Commit(new[] { CreateManifest(5, 1, (null!, 10)) }, "one");
+            var depotPath = Path.Combine(path, "one", "5.bin");
+            Assert.True(File.Exists(depotPath));
+
+            Assert.Null(store.Get(5, "one"));
+            Assert.False(File.Exists(depotPath));
         }
         finally { Directory.Delete(directory, true); }
     }
@@ -114,7 +156,7 @@ public sealed class IncrementalBaselineStoreTests
         return path;
     }
 
-    private static Manifest CreateManifest(uint depotId, ulong manifestId, params (string Id, uint Length)[] chunks)
+    internal static Manifest CreateManifest(uint depotId, ulong manifestId, params (string Id, uint Length)[] chunks)
     {
         var manifest = (Manifest)Activator.CreateInstance(typeof(Manifest), nonPublic: true)!;
         typeof(Manifest).GetProperty(nameof(Manifest.Id))!.SetValue(manifest, manifestId);

@@ -23,7 +23,7 @@ public sealed class SocketCommandInterface : IDisposable
     private readonly SocketProgress _progress;
     private readonly CancellationTokenSource _cts = new();
     private readonly OwnedOperationCoordinator _prefillOperation;
-    private readonly PrefillProtocol _protocol = PrefillProtocol.FromEnvironment(30, AppConfig.MaxConcurrencyOverride);
+    private readonly PrefillProtocol _protocol = PrefillProtocol.FromEnvironment(128, AppConfig.MaxConcurrencyOverride);
     private readonly RequestBudget _budget;
     private readonly TimeProvider _clock;
     private readonly ItemClaims _claims = new();
@@ -231,7 +231,7 @@ public sealed class SocketCommandInterface : IDisposable
                 save();
             }
         }
-        api = new SteamPrefillApi(_authProvider, _progress, Commit, _clock);
+        api = new SteamPrefillApi(_authProvider, _progress, Commit, _clock, _protocol.MaxConcurrentRequests);
         _api = api;
         api.AuthenticationLost += result => HandleAuthenticationLost(api, generation, result);
         if (username != null && token != null)
@@ -721,7 +721,7 @@ public sealed class SocketCommandInterface : IDisposable
                     ,
                     ErrorCode = ready ? null : _signOutCode,
                     ProtocolVersion = PrefillProtocol.Version,
-                    Features = [.. PrefillProtocol.Features, "cacheStatusAppIds", "cacheStatusV2", "addressProbe", "phoneApprovalCode"],
+                    Features = [.. PrefillProtocol.Features, "cacheStatusAppIds", "cacheStatusV2", "prefillMode", "addressProbe", "phoneApprovalCode"],
                     DaemonInstanceId = _protocol.DaemonInstanceId,
                     MaxConcurrentRuns = _protocol.MaxConcurrentRuns,
                     MaxConcurrentRequests = _protocol.MaxConcurrentRequests,
@@ -906,8 +906,40 @@ public sealed class SocketCommandInterface : IDisposable
                 PrefillRecentlyPurchased = bool.TryParse(parameters.GetValueOrDefault("recently_purchased"), out var purchased) && purchased,
                 PrefillTopGames = parameters.TryGetValue("top", out var top) ? int.Parse(top, System.Globalization.CultureInfo.InvariantCulture) : null,
                 Force = bool.TryParse(parameters.GetValueOrDefault("force"), out var force) && force,
-                MaxConcurrency = parameters.TryGetValue("maxConcurrency", out var maximum) ? int.Parse(maximum, System.Globalization.CultureInfo.InvariantCulture) : _protocol.MaxConcurrentRequests
+                MaxConcurrency = _protocol.MaxConcurrentRequests
             };
+            if (parameters.TryGetValue("maxConcurrency", out var maximum))
+            {
+                try
+                {
+                    options.MaxConcurrency = PrefillProtocol.ParseRequestLimit(maximum);
+                }
+                catch (ArgumentException)
+                {
+                    return Task.FromResult(new CommandResponse { Id = request.Id, Error = "invalid-concurrency", ErrorCode = "invalid-concurrency" });
+                }
+            }
+            if (parameters.TryGetValue("mode", out var mode))
+            {
+                IncrementalPrefillMode? parsed = mode switch
+                {
+                    "full" => IncrementalPrefillMode.Full,
+                    "incremental" => IncrementalPrefillMode.Incremental,
+                    "repair" => IncrementalPrefillMode.Repair,
+                    "dry-run" => IncrementalPrefillMode.DryRun,
+                    "bootstrap" => IncrementalPrefillMode.Bootstrap,
+                    _ => null
+                };
+                if (parsed == null)
+                    return Task.FromResult(new CommandResponse { Id = request.Id, Error = "invalid-mode", ErrorCode = "invalid-mode" });
+                options.Mode = parsed.Value;
+            }
+            if (parameters.TryGetValue("cacheGeneration", out var generation))
+            {
+                if (!IsCacheGeneration(generation))
+                    return Task.FromResult(new CommandResponse { Id = request.Id, Error = "invalid-cache-generation", ErrorCode = "invalid-cache-generation" });
+                options.CacheGeneration = generation;
+            }
             var presets = new List<string>();
             if (options.DownloadAllOwnedGames) presets.Add("all");
             if (options.PrefillRecentGames) presets.Add("recent");
@@ -941,9 +973,9 @@ public sealed class SocketCommandInterface : IDisposable
                 CachedDepots = cachedDepots.Select(depot => $"{depot.DepotId}:{depot.ManifestId}").Order(StringComparer.Ordinal).ToArray()
             });
             var progress = new RunProgress(request.Id, _protocol.DaemonInstanceId, captured, PublishRunAsync);
-            var run = new PrefillRun(captured, progress, _budget, _claims, cacheSnapshot);
+            var run = new PrefillRun(captured, progress, _budget, _claims, cacheSnapshot, options.Mode, options.CacheGeneration);
             var sink = new SocketProgress(run: run, sync: _lifecycle, enableDebugLogs: AppConfig.DebugLogs);
-            var admission = _prefillOperation.StartAsync(request.Id, $"{PrefillProtocol.Fingerprint(captured)}:{cacheSnapshot}", progress, async token =>
+            var admission = _prefillOperation.StartAsync(request.Id, $"{PrefillProtocol.Fingerprint(captured)}:{cacheSnapshot}:{options.Mode}:{options.CacheGeneration}", progress, async token =>
             {
                 PrefillRun.Current.Value = run;
                 try
@@ -978,7 +1010,22 @@ public sealed class SocketCommandInterface : IDisposable
                     PrefillRun.Current.Value = null;
                 }
             }, _cts.Token).GetAwaiter().GetResult();
-            if (admission.Accepted && !admission.Replayed) _runs.Add(request.Id, run);
+            if (admission.Accepted && !admission.Replayed)
+            {
+                _runs.Add(request.Id, run);
+                // Every run still in _runs, finished or not, keeps its generation's baselines; any other generation's
+                // baselines belong to a cache the manager has moved past.  The new run is already in the set.
+                try
+                {
+                    api.BaselineStore.DeleteOtherGenerations(
+                        _runs.Values.Select(held => held.Arguments.CacheGeneration).ToHashSet(StringComparer.Ordinal));
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // A baseline left behind only costs disk space, so it never stops the run.
+                    _progress.OnLog(LogLevel.Warning, $"Could not delete old cache generation baselines: {exception.Message}");
+                }
+            }
             return Task.FromResult(new CommandResponse
             {
                 Id = request.Id,
@@ -1003,6 +1050,10 @@ public sealed class SocketCommandInterface : IDisposable
             update.Depots = snapshot.CurrentItem == null ? null : _runs.GetValueOrDefault(snapshot.OperationId)?.Depots.GetValueOrDefault(snapshot.CurrentItem.AppId);
         return _socketServer.BroadcastProgressAsync(new ProgressEvent(update), cancellationToken);
     }
+
+    // The generation names a folder under the baseline store, so only a plain folder name is accepted.
+    private static bool IsCacheGeneration(string generation) =>
+        generation is not ("." or "..") && Regex.IsMatch(generation, @"\A[A-Za-z0-9._-]{1,64}\z");
 
     private void PruneRuns()
     {
@@ -1046,17 +1097,15 @@ public sealed class SocketCommandInterface : IDisposable
     {
         lock (_lifecycle)
         {
-            if (_prefillOperation.IsRunning) return new CommandResponse { Id = request.Id, Success = false, Error = "Active operations must drain before clearing cache." };
-            var result = SteamPrefillApi.ClearCache();
-            if (result.Success && _api != null && _isLoggedIn)
-            {
-                _api.ClearAppInfoCache();
-            }
+            if (_prefillOperation.IsRunning) return new CommandResponse { Id = request.Id, Success = false, Error = "Active operations must drain before clearing cache.", ErrorCode = "prefill-active" };
+            var result = _api != null && _isLoggedIn ? _api.Clear() : SteamPrefillApi.ClearCache();
+            if (result == null) return new CommandResponse { Id = request.Id, Success = false, Error = "App details or manifests are in use; try clearing the cache again when they finish.", ErrorCode = "cache-in-use" };
 
             return new CommandResponse
             {
                 Id = request.Id,
                 Success = result.Success,
+                ErrorCode = result.Success ? null : "clear-failed",
                 Data = result,
                 Message = result.Message,
                 CompletedAt = DateTime.UtcNow
@@ -1083,8 +1132,6 @@ public sealed class SocketCommandInterface : IDisposable
         var api = EnsureLoggedIn();
 
         var operatingSystems = ReadOperatingSystems(request);
-        if (operatingSystems.Count > 0)
-            api.UpdateDownloadOptions(operatingSystems: operatingSystems);
 
         // Parse optional cachedDepots
         List<CachedDepotInput>? cachedDepots = null;
@@ -1094,7 +1141,7 @@ public sealed class SocketCommandInterface : IDisposable
             cachedDepots = JsonSerializer.Deserialize(cachedDepotsJson, DaemonSerializationContext.Default.ListCachedDepotInput);
         }
 
-        var status = await api.GetSelectedAppsStatusAsync(cachedDepots, cancellationToken);
+        var status = await api.GetSelectedAppsStatusAsync(cachedDepots, operatingSystems, cancellationToken);
 
         return new CommandResponse
         {
@@ -1173,6 +1220,14 @@ public sealed class SocketCommandInterface : IDisposable
             {
                 throw new JsonException("expiresAtUtc must use round-trip ISO 8601 format.");
             }
+            // A manager older than the prefillMode feature sends no generation; its runs use the default one.
+            var cacheGeneration = AppConfig.DefaultCacheGeneration;
+            if (request.Parameters.TryGetValue("cacheGeneration", out var generation))
+            {
+                if (!IsCacheGeneration(generation))
+                    return new CommandResponse { Id = request.Id, Error = "invalid-cache-generation", ErrorCode = "invalid-cache-generation" };
+                cacheGeneration = generation;
+            }
             var currentStatus = await api.CheckCacheStatusAsync(
                 currentCachedDepots,
                 cancellationToken,
@@ -1180,7 +1235,8 @@ public sealed class SocketCommandInterface : IDisposable
                 scope,
                 expiresAtUtc,
                 version,
-                operatingSystems);
+                operatingSystems,
+                cacheGeneration);
 
             return new CommandResponse
             {

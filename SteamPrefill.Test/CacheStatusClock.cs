@@ -11,10 +11,16 @@ internal sealed class CacheStatusClock : TimeProvider
         _utcNow = utcNow;
     }
 
+    // Called after every read of the time, so a test can wait for code that reads the clock to reach that read.
+    public Action? Read { get; set; }
+
     public override DateTimeOffset GetUtcNow()
     {
+        DateTimeOffset utcNow;
         lock (_sync)
-            return _utcNow;
+            utcNow = _utcNow;
+        Read?.Invoke();
+        return utcNow;
     }
 
     public override long GetTimestamp()

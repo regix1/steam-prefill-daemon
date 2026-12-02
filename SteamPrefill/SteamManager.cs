@@ -11,7 +11,22 @@
         private readonly CdnPool _cdnPool;
 
         private readonly Func<IPrefillProgress, DownloadHandler> _download;
+        // One catalog preparation at a time: recent games, a run's preparation, an estimate, unowned apps.  The
+        // library load and the cache check do not take it, so they answer while an estimate downloads manifests.
+        // Lock order: take _preparation before _appInfoHandler.AppDetailsLock, and never wait on _preparation while
+        // holding AppDetailsLock.  AppDetailsLock guards every AppInfo.Depots list and the two counts below; no hold of
+        // it here awaits a Steam request, a manifest download or a chunk download.
         private readonly SemaphoreSlim _preparation = new(1, 1);
+
+        // The number of BuildChunkDownloadQueueAsync calls running, each of which reads and writes the manifest
+        // cache folder.  Raised under AppDetailsLock just before the call and lowered when it ends, so ClearCache,
+        // which reads it under the same lock, never deletes the folder while a manifest phase uses it.
+        private int _manifestPhases;
+
+        // The number of metadata loads between the start of RetrieveAppMetadataAsync and the return of their app
+        // lookup.  A clear in between would drop the game a load is merging DLC depots into, and the
+        // load would then refetch it alone and report it without them.  Raised and read like _manifestPhases.
+        private int _detailLoads;
         private readonly DepotHandler _depotHandler;
         private readonly AppInfoHandler _appInfoHandler;
         private readonly TimeProvider _clock;
@@ -102,21 +117,6 @@
         public void Shutdown()
         {
             _steam3.Disconnect();
-        }
-
-        /// <summary>
-        /// Updates download options that can change between prefill runs
-        /// </summary>
-        public void UpdateDownloadOptions(bool? force = null, List<OperatingSystem>? operatingSystems = null)
-        {
-            if (force.HasValue)
-            {
-                _downloadArgs.Force = force.Value;
-            }
-            if (operatingSystems != null && operatingSystems.Count > 0)
-            {
-                _downloadArgs.OperatingSystems = operatingSystems;
-            }
         }
 
         public void Dispose()
@@ -220,17 +220,24 @@
 
                 // Report progress for metadata retrieval (can be slow for large libraries)
                 _progress.OnLog(LogLevel.Info, $"Loading metadata for {distinctAppIds.Count} apps...");
-                await _appInfoHandler.RetrieveAppMetadataAsync(
-                    distinctAppIds,
-                    cancellationToken: cancellationToken);
-                _progress.OnLog(LogLevel.Info, $"Metadata loaded for {distinctAppIds.Count} apps");
+                await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
+                Interlocked.Increment(ref _detailLoads);
+                _appInfoHandler.AppDetailsLock.Release();
+                try
+                {
+                    await _appInfoHandler.RetrieveAppMetadataAsync(
+                        distinctAppIds,
+                        cancellationToken: cancellationToken);
+                    _progress.OnLog(LogLevel.Info, $"Metadata loaded for {distinctAppIds.Count} apps");
 
-                // Whitespace divider
-                _ansiConsole.WriteLine();
+                    // Whitespace divider
+                    _ansiConsole.WriteLine();
 
-                availableGames = await _appInfoHandler.GetAvailableGamesByIdAsync(
-                    distinctAppIds,
-                    cancellationToken);
+                    availableGames = await _appInfoHandler.GetAvailableGamesByIdAsync(
+                        distinctAppIds,
+                        cancellationToken);
+                }
+                finally { Interlocked.Decrement(ref _detailLoads); }
                 if (run != null) availableGames = distinctAppIds.Join(availableGames, id => id, app => app.AppId, (_, app) => app).ToList();
                 _progress.OnLog(LogLevel.Info, $"Starting prefill of {availableGames.Count} games");
             }
@@ -333,15 +340,22 @@
             List<QueuedRequest> chunkDownloadQueue = null;
             List<DepotInfo> skippedDepots = null;
             var linkedDepotsResolved = false;
+            // Dry-run and bootstrap never download, so force keeps their mode.
             var incrementalMode = downloadArgs.Force
+                && downloadArgs.Mode is not (IncrementalPrefillMode.DryRun or IncrementalPrefillMode.Bootstrap)
                 ? IncrementalPrefillMode.Full
-                : AppConfig.IncrementalMode;
+                : downloadArgs.Mode;
             try
             {
+                List<DepotInfo> depots;
+                await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
+                try { depots = appInfo.Depots.ToList(); }
+                finally { _appInfoHandler.AppDetailsLock.Release(); }
+
                 // Filter depots based on specified language/OS/cpu architecture/etc
                 filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
                     downloadArgs,
-                    appInfo.Depots,
+                    depots,
                     cancellationToken);
                 if (filteredDepots.Empty())
                 {
@@ -379,16 +393,24 @@
                     }
                     run.Hold(claim);
                 }
-                await _ansiConsole.StatusSpinner().StartAsync(
-                    "Fetching depot manifests...",
-                    async _ =>
-                    {
-                        (chunkDownloadQueue, skippedDepots) = await _depotHandler.BuildChunkDownloadQueueAsync(
-                            filteredDepots,
-                            incrementalMode,
-                            stageBaseline: true,
-                            cancellationToken: cancellationToken);
-                    });
+                await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
+                Interlocked.Increment(ref _manifestPhases);
+                _appInfoHandler.AppDetailsLock.Release();
+                try
+                {
+                    await _ansiConsole.StatusSpinner().StartAsync(
+                        "Fetching depot manifests...",
+                        async _ =>
+                        {
+                            (chunkDownloadQueue, skippedDepots) = await _depotHandler.BuildChunkDownloadQueueAsync(
+                                filteredDepots,
+                                incrementalMode,
+                                downloadArgs.CacheGeneration,
+                                stageBaseline: true,
+                                cancellationToken: cancellationToken);
+                        });
+                }
+                finally { Interlocked.Decrement(ref _manifestPhases); }
             }
             finally { _preparation.Release(); }
             if (skippedDepots.Any())
@@ -478,7 +500,15 @@
                 if (AppConfig.SkipDownloads || incrementalMode is IncrementalPrefillMode.DryRun or IncrementalPrefillMode.Bootstrap)
                 {
                     _ansiConsole.MarkupLine("");
-                    _progress.OnAppCompleted(appDownloadInfo, AppDownloadResult.Skipped);
+                    // Bootstrap writes no baseline for a depot with no success record and no recoverable manifest,
+                    // so the run has to say so rather than report a plain skip.
+                    var withoutBaseline = incrementalMode == IncrementalPrefillMode.Bootstrap
+                        && !filteredDepots.All(depot => _depotHandler.HasBaseline(depot.DepotId, downloadArgs.CacheGeneration));
+                    _progress.OnAppCompleted(
+                        withoutBaseline
+                            ? new AppDownloadInfo { AppId = appInfo.AppId, Name = appInfo.Name, TotalBytes = appDownloadInfo.TotalBytes, Depots = depotManifests, Reason = "noBaseline" }
+                            : appDownloadInfo,
+                        AppDownloadResult.Skipped);
                     return;
                 }
 
@@ -505,7 +535,7 @@
                             BytesTransferred = run.Bytes(appInfo.AppId.ToString(System.Globalization.CultureInfo.InvariantCulture))
                         };
                         var committed = false;
-                        _steam3.WhileAuthenticated(() => committed = _depotHandler.MarkDownloadAsSuccessful(filteredDepots, run?.Progress, item), cancellationToken);
+                        _steam3.WhileAuthenticated(() => committed = _depotHandler.MarkDownloadAsSuccessful(filteredDepots, run?.Progress, item, downloadArgs.CacheGeneration), cancellationToken);
                         if (!committed) return;
                         _prefillSummaryResult.Updated++;
                         if (run == null) _progress.OnAppCompleted(appDownloadInfo, AppDownloadResult.Success);
@@ -574,6 +604,8 @@
             return _depotHandler.ClearCachedManifests();
         }
 
+        internal IncrementalBaselineStore BaselineStore => _depotHandler.BaselineStore;
+
 
         /// <summary>
         /// Gets status information for selected apps including download sizes.
@@ -581,25 +613,32 @@
         public async Task<List<AppStatus>> GetSelectedAppsStatusAsync(
             List<uint> appIds,
             List<CachedDepotInput>? cachedDepots = null,
+            IReadOnlyList<OperatingSystem>? operatingSystems = null,
             CancellationToken cancellationToken = default)
         {
+            var statusArguments = StatusArguments(operatingSystems);
             await _preparation.WaitAsync(cancellationToken);
             try
             {
                 // Force-refresh app metadata for these specific apps to ensure accurate size calculations
-                _appInfoHandler.InvalidateApps(appIds);
-                await _appInfoHandler.RetrieveAppMetadataAsync(
-                    appIds,
-                    cancellationToken: cancellationToken);
-                await _cdnPool.PopulateAvailableServersAsync(cancellationToken);
+                List<AppInfo> availableGames;
+                await StartFreshLoadAsync(appIds, cancellationToken);
+                try
+                {
+                    await _appInfoHandler.RetrieveAppMetadataAsync(
+                        appIds,
+                        cancellationToken: cancellationToken);
+                    await _cdnPool.PopulateAvailableServersAsync(cancellationToken);
+                    availableGames = await _appInfoHandler.GetAvailableGamesByIdAsync(appIds, cancellationToken);
+                }
+                finally { Interlocked.Decrement(ref _detailLoads); }
 
                 var appStatuses = new ConcurrentBag<AppStatus>();
-                var availableGames = await _appInfoHandler.GetAvailableGamesByIdAsync(appIds, cancellationToken);
 
                 _ansiConsole.LogMarkupVerbose($"Getting status for {Magenta(availableGames.Count)} available games out of {Magenta(appIds.Count)} requested");
 
                 // Build OS names string for error messages
-                var selectedOsNames = string.Join(", ", _downloadArgs.OperatingSystems.Select(os => os.Name));
+                var selectedOsNames = string.Join(", ", statusArguments.OperatingSystems.Select(os => os.Name));
 
                 Dictionary<uint, List<CachedDepotInput>>? cachedByApp = null;
                 IReadOnlyCollection<string>? cachedManifests = null;
@@ -615,6 +654,8 @@
                     _ansiConsole.LogMarkupVerbose($"Using {cachedDepots.Count} cached depot manifests from {cachedByApp.Count} app records for isUpToDate calculation");
                 }
 
+                // Set once Steam has left a sizing request unanswered with no answered Steam sizing since.
+                var unansweredSizing = 0;
                 await Parallel.ForEachAsync(
                     availableGames,
                     new ParallelOptions
@@ -624,17 +665,24 @@
                     },
                     async (app, loopToken) =>
                 {
+                    // Set once the app's manifests are read for its size.
+                    var sizing = false;
                     try
                     {
-                        _ansiConsole.LogMarkupVerbose($"Processing {Cyan(app.Name)}: {app.Depots.Count} depots");
+                        List<DepotInfo> depots;
+                        await _appInfoHandler.AppDetailsLock.WaitAsync(loopToken);
+                        try { depots = app.Depots.ToList(); }
+                        finally { _appInfoHandler.AppDetailsLock.Release(); }
+
+                        _ansiConsole.LogMarkupVerbose($"Processing {Cyan(app.Name)}: {depots.Count} depots");
                         var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
-                            _downloadArgs,
-                            app.Depots,
+                            statusArguments,
+                            depots,
                             loopToken);
                         _ansiConsole.LogMarkupVerbose($"  Filtered to {filteredDepots.Count} depots");
 
                         // Check if game has no depots for the selected OS
-                        if (filteredDepots.Count == 0 && app.Depots.Count > 0)
+                        if (filteredDepots.Count == 0 && depots.Count > 0)
                         {
                             // Game has depots but none match the selected OS
                             appStatuses.Add(new AppStatus
@@ -644,7 +692,8 @@
                                 DownloadSize = 0,
                                 IsUpToDate = false,
                                 IsUnsupportedOs = true,
-                                UnavailableReason = $"Not available for {selectedOsNames}"
+                                UnavailableReason = $"Not available for {selectedOsNames}",
+                                UnavailableReasonCode = "unsupported-os"
                             });
                             return;
                         }
@@ -660,16 +709,37 @@
                                 Name = app.Name,
                                 DownloadSize = 0,
                                 IsUpToDate = false,
-                                UnavailableReason = "No downloadable depots"
+                                UnavailableReason = "No downloadable depots",
+                                UnavailableReasonCode = "no-depots"
                             });
                             return;
                         }
 
-                        var (allChunksForApp, skippedDepots) = await _depotHandler.BuildChunkDownloadQueueAsync(
-                            filteredDepots,
-                            cancellationToken: loopToken);
-                        // Every depot can be dropped while fetching manifests, and an empty list would otherwise
-                        // report the app as up to date with nothing left to download
+                        await _appInfoHandler.AppDetailsLock.WaitAsync(loopToken);
+                        Interlocked.Increment(ref _manifestPhases);
+                        _appInfoHandler.AppDetailsLock.Release();
+                        List<QueuedRequest> allChunksForApp;
+                        List<DepotInfo> skippedDepots;
+                        bool asksSteam;
+                        try
+                        {
+                            // Checked before sizing saves newly downloaded manifests to disk, so only an app that
+                            // actually asked Steam clears an earlier unanswered sizing request.
+                            asksSteam = filteredDepots.Any(depot => !ManifestHandler.ManifestIsCached(depot));
+                            sizing = true;
+                            (allChunksForApp, skippedDepots) = await _depotHandler.BuildChunkDownloadQueueAsync(
+                                filteredDepots,
+                                IncrementalPrefillMode.Full,
+                                AppConfig.DefaultCacheGeneration,
+                                cancellationToken: loopToken);
+                        }
+                        finally { Interlocked.Decrement(ref _manifestPhases); }
+                        if (asksSteam)
+                        {
+                            Volatile.Write(ref unansweredSizing, 0);
+                        }
+                        // Every depot can be dropped while fetching manifests; the app still has files, so its
+                        // size is reported as not worked out rather than up to date or having no depots.
                         if (filteredDepots.Count == 0)
                         {
                             appStatuses.Add(new AppStatus
@@ -678,7 +748,8 @@
                                 Name = app.Name,
                                 DownloadSize = 0,
                                 IsUpToDate = false,
-                                UnavailableReason = "No downloadable depots"
+                                UnavailableReason = "Failed to calculate size",
+                                UnavailableReasonCode = "size-failed"
                             });
                             return;
                         }
@@ -709,7 +780,13 @@
                     {
                         throw;
                     }
-                    catch (SteamConnectionException ex) when (ex.Failure != null)
+                    // Steam leaving one manifest request of this app's sizing unanswered costs this app its size, through
+                    // the arm below, not every other app's answer.  Two in a row with no answered Steam sizing between
+                    // them means Steam stopped answering, and each app left would wait out SteamKit's job timeout in turn,
+                    // so it ends the estimate.  A lost sign-in, or Steam failing before the sizing, also ends it.
+                    catch (SteamConnectionException ex) when (ex.Failure != null
+                        && !(sizing && ex.Failure == SteamFailure.GameDetailsUnavailable
+                            && Interlocked.Exchange(ref unansweredSizing, 1) == 0))
                     {
                         throw;
                     }
@@ -726,7 +803,8 @@
                             Name = app.Name,
                             DownloadSize = 0,
                             IsUpToDate = false,
-                            UnavailableReason = "Failed to calculate size"
+                            UnavailableReason = "Failed to calculate size",
+                            UnavailableReasonCode = "size-failed"
                         });
                     }
                 });
@@ -735,6 +813,18 @@
             }
             finally { _preparation.Release(); }
         }
+
+        private DownloadArguments StatusArguments(IReadOnlyList<OperatingSystem>? operatingSystems) => new DownloadArguments
+        {
+            Force = false,
+            MaxConcurrentRequests = _downloadArgs.MaxConcurrentRequests,
+            OperatingSystems = operatingSystems is { Count: > 0 }
+                ? operatingSystems.ToList()
+                : _downloadArgs.OperatingSystems.ToList(),
+            Architecture = _downloadArgs.Architecture,
+            Language = _downloadArgs.Language,
+            TransferSpeedUnit = _downloadArgs.TransferSpeedUnit
+        };
 
 
         /// <summary>
@@ -749,23 +839,14 @@
             List<CacheAppScope>? scope = null,
             DateTimeOffset? expiresAtUtc = null,
             int? version = null,
-            IReadOnlyList<OperatingSystem>? operatingSystems = null)
+            IReadOnlyList<OperatingSystem>? operatingSystems = null,
+            string cacheGeneration = AppConfig.DefaultCacheGeneration)
         {
             var requestedAppIds = (appIds ?? cachedDepots.Select(depot => depot.AppId)).Distinct().ToList();
             var versionTwo = version == 2;
             var statuses = new ConcurrentDictionary<uint, AppCacheStatus>();
             var deadlineReached = false;
-            var statusArguments = new DownloadArguments
-            {
-                Force = false,
-                MaxConcurrentRequests = _downloadArgs.MaxConcurrentRequests,
-                OperatingSystems = operatingSystems is { Count: > 0 }
-                    ? operatingSystems.ToList()
-                    : _downloadArgs.OperatingSystems.ToList(),
-                Architecture = _downloadArgs.Architecture,
-                Language = _downloadArgs.Language,
-                TransferSpeedUnit = _downloadArgs.TransferSpeedUnit
-            };
+            var statusArguments = StatusArguments(operatingSystems);
 
             AppCacheStatus Unknown(uint appId, string name, CacheReason reason) => new()
             {
@@ -850,11 +931,8 @@
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, reserveCancellation.Token)
                 : null;
             var inspectionToken = inspectionCancellation?.Token ?? cancellationToken;
-            var preparationHeld = false;
             try
             {
-                await _preparation.WaitAsync(inspectionToken);
-                preparationHeld = true;
                 inspectionToken.ThrowIfCancellationRequested();
 
                 var cachedManifests = cachedDepots
@@ -866,14 +944,19 @@
                         group => group.Select(depot => depot.ManifestId).Distinct().ToArray());
 
                 // Force-refresh app metadata for these specific apps to ensure accurate manifest info
-                _appInfoHandler.InvalidateApps(requestedAppIds);
-                await _appInfoHandler.RetrieveAppMetadataAsync(
-                    requestedAppIds,
-                    cancellationToken: inspectionToken);
-                if (!versionTwo)
-                    await _cdnPool.PopulateAvailableServersAsync(inspectionToken);
+                List<AppInfo> availableGames;
+                await StartFreshLoadAsync(requestedAppIds, inspectionToken);
+                try
+                {
+                    await _appInfoHandler.RetrieveAppMetadataAsync(
+                        requestedAppIds,
+                        cancellationToken: inspectionToken);
+                    if (!versionTwo)
+                        await _cdnPool.PopulateAvailableServersAsync(inspectionToken);
 
-                var availableGames = await _appInfoHandler.GetAvailableGamesByIdAsync(requestedAppIds, inspectionToken);
+                    availableGames = await _appInfoHandler.GetAvailableGamesByIdAsync(requestedAppIds, inspectionToken);
+                }
+                finally { Interlocked.Decrement(ref _detailLoads); }
                 var gamesById = availableGames
                     .GroupBy(app => app.AppId)
                     .ToDictionary(group => group.Key, group => group.First());
@@ -883,13 +966,25 @@
 
                 _ansiConsole.LogMarkupVerbose($"Checking cache status for {Magenta(availableGames.Count)} available games out of {Magenta(requestedAppIds.Count)} requested");
 
+                var loopOptions = new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = 5,
+                    CancellationToken = inspectionToken
+                };
+                var updates = new ConcurrentQueue<(uint AppId, AppInfo Game, List<DepotInfo> Depots, Func<long, AppCacheStatus> Checked)>();
+
+                void InspectionFailed(uint app, AppInfo game, Exception ex)
+                {
+                    _ansiConsole.LogMarkupError($"Failed to check cache status for {game.Name} ({game.AppId})");
+                    FileLogger.LogException($"Failed to check cache status for {game.Name}", ex);
+                    // An unexpected failure answers InspectionFailed, also over the outcome stored before the sizing.
+                    if (versionTwo)
+                        statuses[app] = Unknown(app, game.Name, CacheReason.InspectionFailed);
+                }
+
                 await Parallel.ForEachAsync(
                     requestedAppIds,
-                    new ParallelOptions
-                    {
-                        MaxDegreeOfParallelism = 5,
-                        CancellationToken = inspectionToken
-                    },
+                    loopOptions,
                     async (app, loopToken) =>
                 {
                     loopToken.ThrowIfCancellationRequested();
@@ -902,14 +997,19 @@
 
                     try
                     {
+                        List<DepotInfo> depots;
+                        await _appInfoHandler.AppDetailsLock.WaitAsync(loopToken);
+                        try { depots = game.Depots.ToList(); }
+                        finally { _appInfoHandler.AppDetailsLock.Release(); }
+
                         var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
                             statusArguments,
-                            game.Depots,
+                            depots,
                             loopToken);
                         loopToken.ThrowIfCancellationRequested();
 
                         // Check if game has no depots for the selected OS
-                        if (filteredDepots.Count == 0 && game.Depots.Count > 0)
+                        if (filteredDepots.Count == 0 && depots.Count > 0)
                         {
                             if (versionTwo)
                                 statuses.TryAdd(app, Unknown(app, game.Name, CacheReason.UnsupportedOs));
@@ -988,34 +1088,35 @@
                             }
                         }
 
-                        long downloadSize = 0;
-                        if (!versionTwo && outdatedDepots.Count > 0)
-                        {
-                            var outdatedDepotIds = outdatedDepots.Select(d => d.DepotId).ToHashSet();
-                            var depotsToDownload = filteredDepots.Where(d => outdatedDepotIds.Contains(d.DepotId)).ToList();
-                            var (chunks, skippedDepots) = await _depotHandler.BuildChunkDownloadQueueAsync(
-                                depotsToDownload,
-                                cancellationToken: loopToken);
-                            downloadSize = chunks.Sum(e => e.CompressedLength);
-
-                            // The depots stay listed as outdated, they just have no size to add, so say so rather than
-                            // letting the total quietly come up short
-                            if (skippedDepots.Any())
-                            {
-                                _ansiConsole.LogMarkupError($"Could not size {skippedDepots.Count} depots for {game.Name} ({game.AppId}), the download size is incomplete");
-                            }
-                        }
-
-                        loopToken.ThrowIfCancellationRequested();
-                        statuses.TryAdd(app, new AppCacheStatus
+                        AppCacheStatus Checked(long size) => new()
                         {
                             AppId = app,
                             Name = game.Name,
                             IsUpToDate = outcome == CacheOutcome.Current,
                             Outcome = outcome,
-                            DownloadSize = downloadSize,
+                            DownloadSize = size,
                             OutdatedDepots = outdatedDepots
-                        });
+                        };
+                        // The outcome is proved here, so version 2 stores it before anything slow runs: a deadline that
+                        // ends the check during the update sizing below keeps the app's outcome, with no size.
+                        if (versionTwo)
+                            statuses.TryAdd(app, Checked(0));
+
+                        // Version 2 sizes an update only when every outdated depot has a baseline in the request's
+                        // generation, and then counts only the chunks that baseline lacks: what an incremental run sends.
+                        var sizeUpdate = outdatedDepots.Count > 0 && (!versionTwo
+                            || outdatedDepots.All(depot => _depotHandler.HasBaseline(depot.DepotId, cacheGeneration)));
+                        if (sizeUpdate)
+                        {
+                            // Sized in the loop below, once every app's outcome is proved, so a deadline during the sizing
+                            // costs only sizes and never an outcome.
+                            var outdatedDepotIds = outdatedDepots.Select(d => d.DepotId).ToHashSet();
+                            updates.Enqueue((app, game, filteredDepots.Where(d => outdatedDepotIds.Contains(d.DepotId)).ToList(), Checked));
+                            return;
+                        }
+
+                        loopToken.ThrowIfCancellationRequested();
+                        statuses[app] = Checked(0);
                     }
                     catch (OperationCanceledException) when (loopToken.IsCancellationRequested)
                     {
@@ -1027,10 +1128,71 @@
                     }
                     catch (Exception ex)
                     {
-                        _ansiConsole.LogMarkupError($"Failed to check cache status for {game.Name} ({game.AppId})");
-                        FileLogger.LogException($"Failed to check cache status for {game.Name}", ex);
-                        if (versionTwo)
-                            statuses.TryAdd(app, Unknown(app, game.Name, CacheReason.InspectionFailed));
+                        InspectionFailed(app, game, ex);
+                    }
+                });
+
+                await Parallel.ForEachAsync(
+                    updates,
+                    loopOptions,
+                    async (update, loopToken) =>
+                {
+                    var (app, game, depotsToDownload, _) = update;
+                    try
+                    {
+                        long downloadSize = 0;
+                        try
+                        {
+                            // Version 2 skipped the server list above, and a manifest download needs a server.
+                            if (versionTwo)
+                                await _cdnPool.PopulateAvailableServersAsync(loopToken);
+                            await _appInfoHandler.AppDetailsLock.WaitAsync(loopToken);
+                            Interlocked.Increment(ref _manifestPhases);
+                            _appInfoHandler.AppDetailsLock.Release();
+                            List<QueuedRequest> chunks;
+                            List<DepotInfo> skippedDepots;
+                            try
+                            {
+                                (chunks, skippedDepots) = await _depotHandler.BuildChunkDownloadQueueAsync(
+                                    depotsToDownload,
+                                    versionTwo ? IncrementalPrefillMode.DryRun : IncrementalPrefillMode.Full,
+                                    versionTwo ? cacheGeneration : AppConfig.DefaultCacheGeneration,
+                                    cancellationToken: loopToken);
+                            }
+                            finally { Interlocked.Decrement(ref _manifestPhases); }
+                            // Version 2 reports only a proved size, and a depot it could not size leaves the size unproved.
+                            downloadSize = versionTwo && skippedDepots.Any() ? 0 : chunks.Sum(e => e.CompressedLength);
+
+                            // The depots stay listed as outdated, they just have no size to add, so say so rather than
+                            // letting the total quietly come up short
+                            if (skippedDepots.Any())
+                            {
+                                _ansiConsole.LogMarkupError($"Could not size {skippedDepots.Count} depots for {game.Name} ({game.AppId}), the download size is incomplete");
+                            }
+                        }
+                        // Steam leaving one request of the sizing unanswered leaves this update unsized, and version 2
+                        // reports an update it cannot size as 0, so the other apps of the check keep their answers.
+                        // A lost sign-in is not caught here and still ends the check.
+                        catch (SteamConnectionException ex) when (versionTwo && ex.Failure == SteamFailure.GameDetailsUnavailable)
+                        {
+                            _ansiConsole.LogMarkupError($"Could not size the update for {game.Name} ({game.AppId}), Steam did not answer");
+                            FileLogger.LogException($"Could not size the update for {game.Name}", ex);
+                        }
+
+                        loopToken.ThrowIfCancellationRequested();
+                        statuses[app] = update.Checked(downloadSize);
+                    }
+                    catch (OperationCanceledException) when (loopToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (SteamConnectionException ex) when (ex.Failure != null)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        InspectionFailed(app, game, ex);
                     }
                 });
             }
@@ -1038,11 +1200,6 @@
                 && !cancellationToken.IsCancellationRequested)
             {
                 deadlineReached = true;
-            }
-            finally
-            {
-                if (preparationHeld)
-                    _preparation.Release();
             }
 
             return BuildResult();
@@ -1053,11 +1210,13 @@
         public async Task<List<AppInfo>> GetAllAvailableAppsAsync(
             CancellationToken cancellationToken = default)
         {
-            await _preparation.WaitAsync(cancellationToken);
+            var ownedGameIds = _steam3.LicenseManager.AllOwnedAppIds;
+
+            await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
+            Interlocked.Increment(ref _detailLoads);
+            _appInfoHandler.AppDetailsLock.Release();
             try
             {
-                var ownedGameIds = _steam3.LicenseManager.AllOwnedAppIds;
-
                 // Loading app metadata from steam, skipping related DLC apps
                 await _appInfoHandler.RetrieveAppMetadataAsync(
                     ownedGameIds,
@@ -1069,21 +1228,46 @@
 
                 return availableGames;
             }
-            finally { _preparation.Release(); }
+            finally { Interlocked.Decrement(ref _detailLoads); }
         }
 
         /// <summary>
-        /// Clears in-memory caches for app metadata.
-        /// Should be called when manifest cache is cleared to ensure consistency.
+        /// Counts a metadata load in _detailLoads, then fetches the apps from Steam again.  The refresh replaces each
+        /// loaded app only once its DLC depots are merged, so a load running beside it keeps every game's DLC depots.
+        /// The caller lowers _detailLoads when its lookup returns; a failed refresh lowers it here.
         /// </summary>
-        public void ClearAppInfoCache()
+        private async Task StartFreshLoadAsync(List<uint> appIds, CancellationToken cancellationToken)
         {
-            if (!_preparation.Wait(0)) throw new InvalidOperationException("Catalog preparation is active.");
+            await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
+            Interlocked.Increment(ref _detailLoads);
+            _appInfoHandler.AppDetailsLock.Release();
             try
             {
-                _appInfoHandler.ClearLoadedAppInfos();
+                await _appInfoHandler.RefreshAppsAsync(appIds, cancellationToken);
             }
-            finally { _preparation.Release(); }
+            catch
+            {
+                Interlocked.Decrement(ref _detailLoads);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Deletes the manifest cache folder and the in-memory app metadata together.
+        /// Returns null without deleting anything while app info is in use, a metadata load is between its
+        /// requests, or a manifest phase uses the folder.
+        /// </summary>
+        public ClearCacheResult? ClearCache()
+        {
+            if (!_appInfoHandler.AppDetailsLock.Wait(0)) return null;
+            try
+            {
+                if (Volatile.Read(ref _manifestPhases) > 0 || Volatile.Read(ref _detailLoads) > 0) return null;
+                var result = SteamPrefillApi.ClearCache();
+                if (result.Success) _appInfoHandler.ClearLoadedAppInfos();
+                return result;
+            }
+            finally { _appInfoHandler.AppDetailsLock.Release(); }
         }
 
         private async Task PrintUnownedAppsAsync(

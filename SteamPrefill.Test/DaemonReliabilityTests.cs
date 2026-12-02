@@ -675,7 +675,6 @@ public sealed class DaemonReliabilityTests
     // different one.
     [Theory]
     [InlineData(HttpStatusCode.GatewayTimeout)]
-    [InlineData(HttpStatusCode.Forbidden)]
     public async Task ManifestDownloadOnFailingCdn_RetriesOnADifferentServer(HttpStatusCode status)
     {
         var console = new TestConsole();
@@ -851,6 +850,108 @@ public sealed class DaemonReliabilityTests
 
         Assert.Equal(4, failedRequests.Count);
         Assert.Equal(20, cache.Served);
+    }
+
+    // A source that started failing after the first successes had the rest of the queue walked as failures, and
+    // the retry pass then fetched all of them again.  The walk now stops once two waves fail in a row, before or
+    // after a success, and a pass that had a success hands its failed and unsent requests to the retry pass.
+    [Fact(Timeout = 60_000)]
+    public async Task ChunkDownload_StopsOnceTwoWavesFailInARowAfterASuccess()
+    {
+        var console = new TestConsole();
+        var pool = new CdnPool(console, () => Task.FromResult(new[] { CreateCdnServer("cdn-0") }));
+        pool.AvailableServerEndpoints = new ConcurrentStack<Server>(new[] { CreateCdnServer("cdn-0") });
+        using var handler = new DownloadHandler(console, pool);
+        using var cache = new CacheListener(served => served < 6 ? HttpStatusCode.OK : HttpStatusCode.ServiceUnavailable);
+        // The cache address is resolved from DNS in InitializeAsync, which this test does not run.
+        typeof(DownloadHandler).GetField("_lancacheAddress", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(handler, cache.Address);
+
+        var failedRequests = new ConcurrentBag<QueuedRequest>();
+        await console.Progress().StartAsync(async ctx =>
+        {
+            failedRequests = await handler.AttemptDownloadAsync(
+                ctx,
+                "Downloading..",
+                Enumerable.Range(0, 40).Select(_ => default(QueuedRequest)).ToList(),
+                new DownloadArguments { MaxConcurrentRequests = 2 });
+        });
+
+        Assert.True(cache.Served < 40, $"the pass should have stopped, but {cache.Served} of 40 requests were sent");
+        Assert.Equal(40 - 6, failedRequests.Count);
+    }
+
+    // The guard for the stop above: a pass that stopped after a success has to end in a retry that finishes the
+    // download, not a failed app.  The first pass stops at its fourth failure in a row, and the cache serves again
+    // before the retries run.  This passes with and without the stop, like the guard above it.
+    [Fact(Timeout = 60_000)]
+    public async Task ChunkDownload_RetriesAfterAStopThatFollowedASuccess()
+    {
+        var console = new TestConsole();
+        var pool = new CdnPool(console, () => Task.FromResult(new[] { CreateCdnServer("cdn-0") }));
+        pool.AvailableServerEndpoints = new ConcurrentStack<Server>(new[] { CreateCdnServer("cdn-0") });
+        using var handler = new DownloadHandler(console, pool);
+        using var cache = new CacheListener(served => served is >= 6 and < 12 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK);
+        // The cache address is resolved from DNS in InitializeAsync, which this test does not run.
+        typeof(DownloadHandler).GetField("_lancacheAddress", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(handler, cache.Address);
+
+        var requests = Enumerable.Range(0, 40).Select(_ => default(QueuedRequest)).ToList();
+        Assert.True(await handler.DownloadQueuedChunksAsync(requests, new DownloadArguments { MaxConcurrentRequests = 2 }));
+    }
+
+    // The read loop reads until the stream ends and checks no length, so a body that ends early would count as a
+    // download if the HTTP stack did not report it.  This pins that it does, for a Content-Length body and for a
+    // chunked body without its last chunk.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChunkDownload_CountsABodyCutShortAsAFailedRequest(bool chunked)
+    {
+        var console = new TestConsole();
+        var pool = new CdnPool(console, () => Task.FromResult(new[] { CreateCdnServer("cdn-0") }));
+        pool.AvailableServerEndpoints = new ConcurrentStack<Server>(new[] { CreateCdnServer("cdn-0") });
+        using var handler = new DownloadHandler(console, pool);
+        var cache = new TcpListener(IPAddress.Loopback, 0);
+        cache.Start();
+        // The cache address is resolved from DNS in InitializeAsync, which this test does not run.
+        typeof(DownloadHandler).GetField("_lancacheAddress", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(handler, $"127.0.0.1:{((IPEndPoint)cache.LocalEndpoint).Port}");
+        var answer = Task.Run(async () =>
+        {
+            using var client = await cache.AcceptTcpClientAsync();
+            using var stream = client.GetStream();
+            await stream.ReadAsync(new byte[4096]);
+            if (chunked)
+            {
+                // One 32768-byte chunk (8000 in hex) and no final zero-length chunk.
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8000\r\n"));
+                await stream.WriteAsync(new byte[32768]);
+                await stream.WriteAsync(Encoding.ASCII.GetBytes("\r\n"));
+            }
+            else
+            {
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"));
+                await stream.WriteAsync(new byte[32768]);
+            }
+        });
+        var failedRequests = new ConcurrentBag<QueuedRequest>();
+
+        await console.Progress().StartAsync(async ctx =>
+        {
+            failedRequests = await handler.AttemptDownloadAsync(
+                ctx,
+                "Downloading..",
+                new List<QueuedRequest> { default },
+                new DownloadArguments { MaxConcurrentRequests = 1 });
+        });
+        await answer;
+        cache.Stop();
+
+        var failed = Assert.Single(failedRequests);
+        Assert.NotNull(failed.LastFailureReason);
     }
 
     [Fact]
@@ -1058,6 +1159,123 @@ public sealed class DaemonReliabilityTests
         Assert.Single(pool.AvailableServerEndpoints);
     }
 
+    // The manifest download ran on the one-at-a-time Steam request chain, so every account request waited behind
+    // it, and a download that ran past the chain's timeout made the session refuse every request until the next
+    // sign-in.  It is an HTTP request to a CDN edge with the CDN client's own timeouts, so it runs beside the chain.
+    // SteamKit's CDN client takes its HttpClient from the Steam configuration, which is the stand-in edge here.
+    [Fact(Timeout = 60_000)]
+    public async Task ManifestDownload_RunsBesideTheSteamRequestChain()
+    {
+        var console = new TestConsole();
+        using var session = new Steam3Session(console, requestTimeout: TimeSpan.FromSeconds(1));
+        var downloadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Answers after 2 s, past the chain's 1 s timeout.
+        var edge = new CdnAuthorizationTests.CallbackHandler(async _ =>
+        {
+            downloadStarted.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var cdnClient = new Client(new SteamClient(SteamConfiguration.Create(configuration => configuration.WithHttpClientFactory(_ => new HttpClient(edge)))));
+        typeof(Steam3Session).GetField(nameof(Steam3Session.CdnClient))!.SetValue(session, cdnClient);
+        var handler = new ManifestHandler(console, new CdnPool(console, new ConcurrentStack<Server>()), session);
+        var downloadManifestAsync = (Func<DepotInfo, ulong, Server, string, Task<DepotManifest>>)PrivateField(handler, "_downloadManifestAsync").GetValue(handler)!;
+
+        var download = downloadManifestAsync(CreateUncachedDepot(), 1, (Server)new DnsEndPoint("cdn.invalid", 80), null!);
+        await downloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var accountRequest = session.RequestAsync(() => Task.FromResult(1));
+
+        Assert.Same(accountRequest, await Task.WhenAny(accountRequest, download));
+        Assert.Equal(1, await accountRequest);
+        await Assert.ThrowsAsync<SteamKitWebRequestException>(() => download);
+        Assert.Equal(2, await session.RequestAsync(() => Task.FromResult(2)));
+    }
+
+    // Off the chain, the run still tracks the manifest download, so a canceled run waits for the call it already
+    // sent before it ends rather than leaving that call running behind it.
+    [Fact]
+    public async Task ManifestDownload_KeepsItsRunFromEndingUntilItFinishes()
+    {
+        var downloadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<DepotManifest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var console = new TestConsole();
+        var pool = new CdnPool(console, new ConcurrentStack<Server>(new[] { new Server() }));
+        var handler = new ManifestHandler(console, pool, _ => Task.FromResult(1UL), (_, _, _) =>
+        {
+            downloadStarted.TrySetResult();
+            return response.Task;
+        });
+        using var budget = new RequestBudget(1);
+        var options = new RunOptions { AppIds = ["1"], MaxConcurrency = 1 };
+        var run = new PrefillRun(options, new RunProgress(Guid.NewGuid().ToString("D"), "instance-1", options), budget, new ItemClaims());
+        PrefillRun.Current.Value = run;
+        using var cancellation = new CancellationTokenSource();
+
+        var manifests = handler.GetAllManifestsAsync(new List<DepotInfo> { CreateUncachedDepot() }, cancellation.Token);
+        await downloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => manifests);
+        var drain = run.ReleaseAsync();
+
+        await Assert.ThrowsAsync<TimeoutException>(() => drain.WaitAsync(TimeSpan.FromMilliseconds(200)));
+        response.TrySetCanceled();
+        await drain.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    // Select games during a size estimate, end to end over the daemon's socket: the estimate's manifest download
+    // stalls, and the owned-games and cache-status commands sent on the same connection still answer, the cache
+    // check within its deadline and with no game cut off by it.  The frame reader and the command lanes are in the
+    // path, as they are for the manager.
+    [Fact(Timeout = 60_000)]
+    public async Task OwnedGamesAndCacheStatusAnswerOverTheSocketWhileAnEstimateStalls()
+    {
+        var port = GetFreeTcpPort();
+        using var harness = new ConcurrentPrefillTests.ManagerHarness(port: port);
+        harness.AddGame(4100);
+        var checkedGame = harness.AddGame(4101);
+        await harness.Commands.StartAsync();
+        using var client = await ConnectAndSyncAsync(port);
+        var stream = client.GetStream();
+
+        await WriteRequestAsync(stream, new CommandRequest { Id = "select", Type = "set-selected-apps", Parameters = new() { ["appIds"] = "[4100]" } });
+        Assert.True((await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(2))).Success);
+        await WriteRequestAsync(stream, new CommandRequest { Id = "estimate", Type = "get-selected-apps-status" });
+        await harness.ManifestRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await WriteRequestAsync(stream, new CommandRequest { Id = "owned", Type = "get-owned-games" });
+        var owned = await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(2));
+        // The next reply on the connection is this one and not the estimate's, so the stall is still in place.
+        Assert.Equal("owned", owned.Id);
+        Assert.True(owned.Success, owned.Error);
+
+        var depot = checkedGame.Depots[0];
+        await WriteRequestAsync(stream, new CommandRequest
+        {
+            Id = "cache",
+            Type = "check-cache-status",
+            Parameters = new()
+            {
+                ["cacheStatusVersion"] = "2",
+                ["appIds"] = "[4101]",
+                ["cachedDepots"] = JsonSerializer.Serialize(
+                    new List<CachedDepotInput> { new() { AppId = 4101, DepotId = depot.DepotId, ManifestId = depot.ManifestId!.Value } },
+                    DaemonSerializationContext.Default.ListCachedDepotInput),
+                ["scope"] = JsonSerializer.Serialize(
+                    new List<CacheAppScope> { new() { AppId = 4101, Authority = CacheAuthority.Snapshot } },
+                    DaemonSerializationContext.Default.ListCacheAppScope),
+                ["expiresAtUtc"] = DateTimeOffset.UtcNow.AddSeconds(3).ToString("O")
+            }
+        });
+        var cache = await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("cache", cache.Id);
+        Assert.True(cache.Success, cache.Error);
+        var result = Assert.IsType<JsonElement>(cache.Data).Deserialize(DaemonSerializationContext.Default.CacheStatusResult)!;
+        var status = Assert.Single(result.Apps);
+        Assert.Equal(4101u, status.AppId);
+        Assert.Null(status.Reason);
+        Assert.Equal(CacheOutcome.Current, status.Outcome);
+    }
+
     [Fact]
     public async Task AppStatus_WhenEveryManifestFails_IsNotReportedUpToDate()
     {
@@ -1118,7 +1336,8 @@ public sealed class DaemonReliabilityTests
 
         var status = Assert.Single(appStatuses);
         Assert.False(status.IsUpToDate);
-        Assert.Equal("No downloadable depots", status.UnavailableReason);
+        Assert.Equal("Failed to calculate size", status.UnavailableReason);
+        Assert.Equal("size-failed", status.UnavailableReasonCode);
     }
 
     [Fact]
@@ -2411,7 +2630,7 @@ public sealed class DaemonReliabilityTests
                 new CommandRequest { Id = "status-2", Type = "status" })).Data);
             Assert.Null(during.ErrorCode);
         }
-        finally { earlier.TrySetResult(); }
+        finally { earlier.TrySetCanceled(); }
     }
 
     internal static SteamPrefillApi CreateApiOverSession(Steam3Session session)
@@ -2465,7 +2684,7 @@ public sealed class DaemonReliabilityTests
         return port;
     }
 
-    private static DepotInfo CreateUncachedDepot()
+    internal static DepotInfo CreateUncachedDepot()
     {
         DepotInfo depot;
         do

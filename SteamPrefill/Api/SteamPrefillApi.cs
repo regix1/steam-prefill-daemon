@@ -15,6 +15,7 @@ public sealed class SteamPrefillApi : IDisposable
     private readonly IPrefillProgress _progress;
     private readonly Action<Action>? _commitCredentials;
     private readonly TimeProvider _clock;
+    private readonly int _maxConcurrentRequests;
     public event Action<EResult?>? AuthenticationLost;
 
     private SteamManager? _steamManager;
@@ -30,16 +31,19 @@ public sealed class SteamPrefillApi : IDisposable
     /// </summary>
     /// <param name="authProvider">Provider for Steam authentication credentials</param>
     /// <param name="progress">Optional progress reporter for status updates</param>
+    /// <param name="maxConcurrentRequests">The daemon's request limit, used wherever a caller picks none</param>
     public SteamPrefillApi(
         ISteamAuthProvider authProvider,
         IPrefillProgress? progress = null,
         Action<Action>? commitCredentials = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        int maxConcurrentRequests = 128)
     {
         _authProvider = authProvider ?? throw new ArgumentNullException(nameof(authProvider));
         _progress = progress ?? NullProgress.Instance;
         _commitCredentials = commitCredentials;
         _clock = clock ?? TimeProvider.System;
+        _maxConcurrentRequests = maxConcurrentRequests;
     }
 
     /// <summary>
@@ -54,6 +58,7 @@ public sealed class SteamPrefillApi : IDisposable
     }
     internal string? Username => _steamManager?.Username;
     internal DateTime? AuthExpiryUtc => _steamManager?.AuthExpiryUtc;
+    internal IncrementalBaselineStore BaselineStore => _steamManager!.BaselineStore;
 
     /// <summary>
     /// Initializes the API and logs into Steam.
@@ -79,6 +84,7 @@ public sealed class SteamPrefillApi : IDisposable
             {
                 Force = false,
                 TransferSpeedUnit = TransferSpeedUnit.Bits,
+                MaxConcurrentRequests = _maxConcurrentRequests,
                 OperatingSystems = new List<OperatingSystem> { OperatingSystem.Windows, OperatingSystem.Linux, OperatingSystem.MacOS }
             };
 
@@ -177,7 +183,10 @@ public sealed class SteamPrefillApi : IDisposable
     /// Gets detailed status information for selected apps including download sizes.
     /// Requires login to be completed.
     /// </summary>
-    public async Task<SelectedAppsStatus> GetSelectedAppsStatusAsync(List<CachedDepotInput>? cachedDepots = null, CancellationToken cancellationToken = default)
+    public async Task<SelectedAppsStatus> GetSelectedAppsStatusAsync(
+        List<CachedDepotInput>? cachedDepots = null,
+        IReadOnlyList<OperatingSystem>? operatingSystems = null,
+        CancellationToken cancellationToken = default)
     {
         ThrowIfNotInitialized();
         ThrowIfDisposed();
@@ -199,6 +208,7 @@ public sealed class SteamPrefillApi : IDisposable
             var appStatuses = await _steamManager!.GetSelectedAppsStatusAsync(
                 appIds,
                 cachedDepots,
+                operatingSystems,
                 cancellationToken);
             var totalSize = appStatuses.Sum(a => a.DownloadSize);
             var totalSizeFormatted = ByteSize.FromBytes(totalSize);
@@ -235,7 +245,8 @@ public sealed class SteamPrefillApi : IDisposable
         List<CacheAppScope>? scope = null,
         DateTimeOffset? expiresAtUtc = null,
         int? version = null,
-        IReadOnlyList<OperatingSystem>? operatingSystems = null)
+        IReadOnlyList<OperatingSystem>? operatingSystems = null,
+        string cacheGeneration = AppConfig.DefaultCacheGeneration)
     {
         ThrowIfNotInitialized();
         ThrowIfDisposed();
@@ -249,7 +260,8 @@ public sealed class SteamPrefillApi : IDisposable
                 scope,
                 expiresAtUtc,
                 version,
-                operatingSystems);
+                operatingSystems,
+                cacheGeneration);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -337,8 +349,10 @@ public sealed class SteamPrefillApi : IDisposable
         var arguments = PrefillRun.Current.Value?.Arguments ?? new DownloadArguments
         {
             Force = options.Force,
+            Mode = options.Mode,
+            CacheGeneration = options.CacheGeneration,
             OperatingSystems = options.OperatingSystems.ToList(),
-            MaxConcurrentRequests = options.MaxConcurrency ?? AppConfig.MaxConcurrencyOverride ?? 30
+            MaxConcurrentRequests = options.MaxConcurrency ?? _maxConcurrentRequests
         };
 
         output.OnOperationStarted("Prefill operation");
@@ -404,28 +418,22 @@ public sealed class SteamPrefillApi : IDisposable
     }
 
     /// <summary>
-    /// Clears the in-memory app info cache.
-    /// Should be called when clearing disk cache to ensure data consistency.
+    /// Deletes the manifest cache folder and, when signed in, the in-memory app info with it.
+    /// Returns null without deleting anything while a request still reads app info or the folder.
     /// </summary>
-    public void ClearAppInfoCache()
+    public ClearCacheResult? Clear()
     {
         if (_steamManager != null && _isInitialized)
         {
-            _steamManager.ClearAppInfoCache();
-            _progress.OnLog(LogLevel.Info, "Cleared in-memory app info cache");
+            var result = _steamManager.ClearCache();
+            if (result != null) _progress.OnLog(LogLevel.Info, "Cleared in-memory app info cache");
+            return result;
         }
+        return ClearCache();
     }
 
-    /// <summary>
-    /// Updates download options that affect filtering (e.g., operating systems).
-    /// </summary>
-    public void UpdateDownloadOptions(bool? force = null, List<OperatingSystem>? operatingSystems = null)
-    {
-        if (_steamManager != null && _isInitialized)
-        {
-            _steamManager.UpdateDownloadOptions(force, operatingSystems);
-        }
-    }
+    // A test replaces the delete to fail it: the folder is a fixed path, and the daemon runs as root.
+    internal static Action<string, bool> DeleteDirectory { get; set; } = Directory.Delete;
 
     /// <summary>
     /// Clears the temporary cache directory to free up disk space.
@@ -464,7 +472,7 @@ public sealed class SteamPrefillApi : IDisposable
 
         try
         {
-            Directory.Delete(tempDir.FullName, true);
+            DeleteDirectory(tempDir.FullName, true);
             // Recreate the temp directory so future operations can use it
             Directory.CreateDirectory(AppConfig.TempDir);
             var clearedSize = ByteSize.FromBytes(totalBytes);

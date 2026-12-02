@@ -15,7 +15,6 @@
         private readonly string _successPath;
         private readonly Action<string, string> _replace;
         private readonly IncrementalBaselineStore _baselineStore;
-        private readonly IncrementalPrefillMode _incrementalMode;
         private readonly ConcurrentDictionary<(uint DepotId, ulong ManifestId), Manifest> _pendingBaselines = new();
         private IAnsiConsole _ansiConsole;
 
@@ -27,7 +26,7 @@
 
         internal DepotHandler(Steam3Session steam3Session, AppInfoHandler appInfoHandler, ManifestHandler manifestHandler,
             string successPath = null, Action<string, string> replace = null,
-            IncrementalBaselineStore baselineStore = null, IncrementalPrefillMode? incrementalMode = null)
+            IncrementalBaselineStore baselineStore = null)
         {
             _steam3Session = steam3Session;
             _appInfoHandler = appInfoHandler;
@@ -35,7 +34,6 @@
             _successPath = successPath ?? AppConfig.SuccessfullyDownloadedDepotsPath;
             _replace = replace ?? ((source, destination) => File.Move(source, destination, true));
             _baselineStore = baselineStore ?? new IncrementalBaselineStore();
-            _incrementalMode = incrementalMode ?? AppConfig.IncrementalMode;
 
             if (File.Exists(_successPath))
             {
@@ -44,10 +42,8 @@
             }
         }
 
-        public void MarkDownloadAsSuccessful(List<DepotInfo> depots)
-            => MarkDownloadAsSuccessful(depots, null, null);
-
-        internal bool MarkDownloadAsSuccessful(List<DepotInfo> depots, RunProgress progress, RunItemSnapshot item)
+        internal bool MarkDownloadAsSuccessful(List<DepotInfo> depots, RunProgress progress, RunItemSnapshot item,
+            string cacheGeneration)
         {
             lock (_commit)
             {
@@ -81,7 +77,7 @@
                             .ToList();
                         if (manifests.Count > 0 && manifests.Count != depots.Count)
                             throw new InvalidOperationException("Cannot commit an incremental baseline before every depot manifest has been prepared.");
-                        if (manifests.Count > 0) _baselineStore.Commit(manifests);
+                        if (manifests.Count > 0) _baselineStore.Commit(manifests, cacheGeneration);
                         _replace(temporary, _successPath);
                         _downloadedDepots = merged;
                         foreach (var depot in depots)
@@ -108,8 +104,7 @@
             // another run's snapshot or the standalone client's completed-download history.
             if (cachedDepots != null)
                 return depots.All(depot => cachedDepots.Contains($"{depot.DepotId}:{depot.ManifestId}"));
-            lock (_commit) return depots.All(e => _downloadedDepots.ContainsKey(e.DepotId)
-                                   && _downloadedDepots[e.DepotId].Contains(e.ManifestId.Value));
+            lock (_commit) return depots.All(e => ManifestIsInSuccessfulHistory(e.DepotId, e.ManifestId.Value));
         }
 
         /// <summary>
@@ -236,7 +231,13 @@
                 var linkedApp = await _appInfoHandler.GetAppInfoAsync(
                     depotInfo.DepotFromApp.Value,
                     cancellationToken);
-                var linkedDepot = linkedApp.Depots.FirstOrDefault(e => e.DepotId == depotInfo.DepotId);
+                DepotInfo linkedDepot;
+                await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
+                try
+                {
+                    linkedDepot = linkedApp.Depots.FirstOrDefault(e => e.DepotId == depotInfo.DepotId);
+                }
+                finally { _appInfoHandler.AppDetailsLock.Release(); }
                 if (linkedDepot?.ManifestId == null)
                 {
                     depots.Remove(depotInfo);
@@ -253,7 +254,8 @@
         /// <returns></returns>
         public async Task<(List<QueuedRequest> Chunks, List<DepotInfo> SkippedDepots)> BuildChunkDownloadQueueAsync(
             List<DepotInfo> depots,
-            IncrementalPrefillMode? mode = null,
+            IncrementalPrefillMode mode,
+            string cacheGeneration,
             bool stageBaseline = false,
             CancellationToken cancellationToken = default)
         {
@@ -264,25 +266,18 @@
             foreach (var depotManifest in depotManifests)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var baseline = _baselineStore.Get(depotManifest.DepotId);
-                var effectiveMode = mode ?? _incrementalMode;
-                if (stageBaseline && effectiveMode is (IncrementalPrefillMode.Incremental
-                    or IncrementalPrefillMode.Full
-                    or IncrementalPrefillMode.Repair))
-                {
-                    StagePendingBaseline(depotManifest);
-                }
+                var baseline = _baselineStore.Get(depotManifest.DepotId, cacheGeneration);
                 var legacySuccess = ManifestIsInSuccessfulHistory(depotManifest.DepotId, depotManifest.Id);
-                if (stageBaseline && effectiveMode == IncrementalPrefillMode.Bootstrap
+                if (stageBaseline && mode == IncrementalPrefillMode.Bootstrap
                     && !legacySuccess && baseline == null)
                 {
-                    baseline = await RecoverHistoricalBaselineAsync(depotManifest.DepotId, depots, cancellationToken);
+                    baseline = await RecoverHistoricalBaselineAsync(depotManifest.DepotId, depots, cacheGeneration, cancellationToken);
                 }
                 var (dedupedChunks, stats) = IncrementalChunkPlanner.Plan(
-                    depotManifest, baseline, effectiveMode, legacySuccess);
-                if (stageBaseline && effectiveMode == IncrementalPrefillMode.Bootstrap && legacySuccess)
+                    depotManifest, baseline, mode, legacySuccess);
+                if (stageBaseline && mode == IncrementalPrefillMode.Bootstrap && legacySuccess)
                 {
-                    _baselineStore.Commit(new[] { depotManifest });
+                    _baselineStore.Commit(new[] { depotManifest }, cacheGeneration);
                 }
                 if (stats.SkippedChunks > 0)
                 {
@@ -299,6 +294,15 @@
                     cancellationToken.ThrowIfCancellationRequested();
                     chunkQueue.Add(new QueuedRequest(depotManifest, chunk));
                 }
+            }
+            // Staged only once every depot is planned, so a cancel or failure in the loop above leaves nothing staged
+            // for an app that will never commit.
+            if (stageBaseline && mode is (IncrementalPrefillMode.Incremental
+                or IncrementalPrefillMode.Full
+                or IncrementalPrefillMode.Repair))
+            {
+                foreach (var depotManifest in depotManifests)
+                    StagePendingBaseline(depotManifest);
             }
             return (chunkQueue, skippedDepots);
         }
@@ -318,6 +322,10 @@
 
         internal int PendingBaselineCount => _pendingBaselines.Count;
 
+        internal bool HasBaseline(uint depotId, string cacheGeneration) => _baselineStore.Get(depotId, cacheGeneration) != null;
+
+        internal IncrementalBaselineStore BaselineStore => _baselineStore;
+
         internal bool ManifestIsInSuccessfulHistory(uint depotId, ulong manifestId)
         {
             lock (_commit)
@@ -325,7 +333,7 @@
         }
 
         private async Task<IncrementalDepotBaseline> RecoverHistoricalBaselineAsync(
-            uint depotId, List<DepotInfo> currentDepots, CancellationToken cancellationToken)
+            uint depotId, List<DepotInfo> currentDepots, string cacheGeneration, CancellationToken cancellationToken)
         {
             ulong[] candidates;
             lock (_commit)
@@ -341,10 +349,10 @@
                 var (manifests, skipped) = await _manifestHandler.GetAllManifestsAsync(request, cancellationToken);
                 var historical = manifests.SingleOrDefault();
                 if (historical == null || skipped.Count > 0) continue;
-                _baselineStore.Commit(new[] { historical });
+                _baselineStore.Commit(new[] { historical }, cacheGeneration);
                 _ansiConsole?.LogMarkupVerbose(
                     $"Recovered historical manifest {LightYellow(manifestId)} for depot {LightYellow(depotId)}");
-                return _baselineStore.Get(depotId);
+                return _baselineStore.Get(depotId, cacheGeneration);
             }
             _ansiConsole?.LogMarkupVerbose(
                 $"No historical manifest could be recovered for changed depot {LightYellow(depotId)}");

@@ -3,28 +3,26 @@ namespace SteamPrefill.Handlers
     /// <summary>
     /// Persists the chunk inventory of the last successfully completed manifest for each depot.
     /// This is deliberately stored under Config rather than the disposable manifest cache.
+    /// Each cache generation keeps its own folder, <c>&lt;root&gt;/&lt;generation&gt;/</c>, so a run under one
+    /// generation never reads or removes another generation's baselines.
     /// </summary>
     public sealed class IncrementalBaselineStore
     {
         private readonly object _gate = new();
         private readonly string _root;
-        private readonly string _cacheGeneration;
         private readonly Action<string, string> _replace;
 
-        public IncrementalBaselineStore(string path = null, string cacheGeneration = null,
-            Action<string, string> replace = null)
+        public IncrementalBaselineStore(string path = null, Action<string, string> replace = null)
         {
             _root = path ?? AppConfig.IncrementalStatePath;
-            _cacheGeneration = cacheGeneration ?? AppConfig.CacheGeneration;
             _replace = replace ?? ((source, destination) => File.Move(source, destination, true));
         }
 
-        public IncrementalDepotBaseline Get(uint depotId)
+        public IncrementalDepotBaseline Get(uint depotId, string cacheGeneration)
         {
             lock (_gate)
             {
-                if (!GenerationMatches()) return null;
-                var path = DepotPath(depotId);
+                var path = DepotPath(depotId, cacheGeneration);
                 Manifest manifest;
                 try
                 {
@@ -37,7 +35,8 @@ namespace SteamPrefill.Handlers
                     return null;
                 }
                 if (manifest == null) return null;
-                if (manifest.DepotId != depotId)
+                // A chunk without an id cannot be compared with the current manifest, so the file is damaged too.
+                if (manifest.DepotId != depotId || manifest.Files.Any(file => file.Chunks.Any(chunk => chunk.ChunkId == null)))
                 {
                     File.Delete(path);
                     return null;
@@ -53,14 +52,14 @@ namespace SteamPrefill.Handlers
             }
         }
 
-        public void Commit(IEnumerable<Manifest> manifests)
+        public void Commit(IEnumerable<Manifest> manifests, string cacheGeneration)
         {
             lock (_gate)
             {
-                EnsureGenerationForWrite();
+                Directory.CreateDirectory(Path.Combine(_root, cacheGeneration));
                 foreach (var manifest in manifests)
                 {
-                    manifest.SaveToFile(DepotPath(manifest.DepotId), _replace);
+                    manifest.SaveToFile(DepotPath(manifest.DepotId, cacheGeneration), _replace);
                 }
             }
         }
@@ -69,59 +68,35 @@ namespace SteamPrefill.Handlers
         {
             lock (_gate)
             {
-                var count = Directory.Exists(DepotsPath)
-                    ? Directory.EnumerateFiles(DepotsPath, "*.bin").Count()
+                var count = Directory.Exists(_root)
+                    ? Directory.EnumerateFiles(_root, "*.bin", SearchOption.AllDirectories).Count()
                     : 0;
                 if (Directory.Exists(_root)) Directory.Delete(_root, true);
                 return count;
             }
         }
 
-        private string DepotsPath => Path.Combine(_root, "depots");
-        private string GenerationPath => Path.Combine(_root, "generation.txt");
-        private string DepotPath(uint depotId) => Path.Combine(DepotsPath, $"{depotId}.bin");
+        // A test replaces the delete to fail it: the folders sit on the config volume, and the daemon runs as root.
+        internal static Action<string, bool> DeleteDirectory { get; set; } = Directory.Delete;
 
-        private bool GenerationMatches()
+        /// <summary>
+        /// Deletes the folder of every generation not in <paramref name="kept"/>.
+        /// </summary>
+        public void DeleteOtherGenerations(IReadOnlySet<string> kept)
         {
-            try
+            lock (_gate)
             {
-                return String.Equals(File.ReadAllText(GenerationPath).Trim(), _cacheGeneration,
-                    StringComparison.Ordinal);
-            }
-            catch (IOException)
-            {
-                return false;
-            }
-        }
-
-        private void EnsureGenerationForWrite()
-        {
-            if (GenerationMatches())
-            {
-                Directory.CreateDirectory(DepotsPath);
-                return;
-            }
-            if (Directory.Exists(_root)) Directory.Delete(_root, true);
-            Directory.CreateDirectory(DepotsPath);
-            AtomicWriteText(GenerationPath, _cacheGeneration + Environment.NewLine);
-        }
-
-        private void AtomicWriteText(string path, string value)
-        {
-            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(stream))
+                // The root exists only once a run has committed a baseline.
+                if (!Directory.Exists(_root)) return;
+                foreach (var folder in Directory.GetDirectories(_root))
                 {
-                    writer.Write(value);
-                    writer.Flush();
-                    stream.Flush(true);
+                    if (!kept.Contains(Path.GetFileName(folder))) DeleteDirectory(folder, true);
                 }
-                File.Move(temporary, path, true);
             }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
+
+        // The generation is a folder name the socket command validated; the file name keeps the numeric depot id.
+        private string DepotPath(uint depotId, string cacheGeneration) => Path.Combine(_root, cacheGeneration, $"{depotId}.bin");
     }
 
     public static class IncrementalChunkPlanner

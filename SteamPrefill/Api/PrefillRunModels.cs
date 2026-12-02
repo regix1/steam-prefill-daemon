@@ -70,9 +70,20 @@ namespace SteamPrefill.Api
         public int? PrefillTopGames { get; set; }
 
         /// <summary>
-        /// Force re-download even if already up to date
+        /// Force re-download even if already up to date, except in a dry run or a bootstrap, which send no chunks
         /// </summary>
         public bool Force { get; set; }
+
+        /// <summary>
+        /// How chunks are planned against the last successful baseline.  <see cref="Force"/> selects full mode, except
+        /// for a dry run or a bootstrap, which keep their mode.
+        /// </summary>
+        public IncrementalPrefillMode Mode { get; set; } = IncrementalPrefillMode.Full;
+
+        /// <summary>
+        /// The cache generation whose baselines this run reads and writes.
+        /// </summary>
+        public string CacheGeneration { get; set; } = AppConfig.DefaultCacheGeneration;
 
         /// <summary>
         /// Target operating systems for downloads. Defaults to the current OS.
@@ -133,6 +144,11 @@ namespace SteamPrefill.Api
         /// Human-readable reason why the game is unavailable (e.g., "Not available for Linux")
         /// </summary>
         public string? UnavailableReason { get; init; }
+        /// <summary>
+        /// Why the game is unavailable, as a key a client can translate: <c>unsupported-os</c>, <c>no-depots</c> or
+        /// <c>size-failed</c>
+        /// </summary>
+        public string? UnavailableReasonCode { get; init; }
     }
 
     /// <summary>

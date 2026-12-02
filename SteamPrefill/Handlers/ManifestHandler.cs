@@ -21,19 +21,40 @@ namespace SteamPrefill.Handlers
         {
             _ansiConsole = ansiConsole;
             _cdnPool = cdnPool;
-            _requestManifestCodeAsync = depot =>
+            _requestManifestCodeAsync = depot => UntilSignInLostAsync(
                 steam3Session.RequestAsync(() => steam3Session.SteamContent.GetManifestRequestCode(
                     depot.DepotId,
                     depot.ManifestRequestAppId,
                     depot.ManifestId.Value,
-                    "public"), steam3Session.AuthLostToken);
-            _downloadManifestAsync = (depot, manifestRequestCode, server, token) =>
-                steam3Session.RequestAsync(() => steam3Session.CdnClient.DownloadManifestAsync(
+                    "public"), steam3Session.AuthLostToken), steam3Session);
+            // Called directly rather than through the one-at-a-time Steam request chain: it is an HTTP request to a CDN
+            // edge, not an account request, and on the chain it held up every account request behind it and, past the
+            // chain's timeout, made the session refuse requests until the next sign-in.  SteamKit's client bounds it
+            // instead: 60 s to the headers (Client.RequestTimeout, set in Steam3Session) and 60 s for the body
+            // (Client.ResponseBodyTimeout) when the reply has a Content-Length, so a canceled run's drain waits up to
+            // about 120 s for a call already sent; a reply without a Content-Length is read with no limit.  Losing the
+            // sign-in ends the wait at once, as a Steam failure that says nothing about the edge.
+            _downloadManifestAsync = (depot, manifestRequestCode, server, token) => UntilSignInLostAsync(
+                steam3Session.CdnClient.DownloadManifestAsync(
                     depot.DepotId,
                     depot.ManifestId.Value,
                     manifestRequestCode,
                     server,
-                    cdnAuthToken: token), steam3Session.AuthLostToken);
+                    cdnAuthToken: token), steam3Session);
+        }
+
+        // A status check reads manifests on its own command's token, which a lost sign-in does not cancel, so the wait
+        // ends here as a lost sign-in rather than as a cancel the callers take for a slow edge or a timed out request.
+        private static async Task<T> UntilSignInLostAsync<T>(Task<T> request, Steam3Session steam3Session)
+        {
+            try
+            {
+                return await request.WaitAsync(steam3Session.AuthLostToken);
+            }
+            catch (OperationCanceledException exception) when (steam3Session.AuthLostToken.IsCancellationRequested)
+            {
+                throw new SteamConnectionException(SteamFailure.AuthLost, exception);
+            }
         }
 
         internal ManifestHandler(
@@ -189,73 +210,101 @@ namespace SteamPrefill.Handlers
                 depot,
                 cancellationToken);
 
-            Server server = _cdnPool.TakeConnection();
+            var run = SteamPrefill.Api.PrefillRun.Current.Value;
+            // A status read, a cache check or a size estimate, sizes several apps at once, so it leaves a server to a
+            // prefill downloading beside it, while a prefill waits for a live status read to return a server.
+            var server = run == null
+                ? await _cdnPool.TakeStatusReadConnectionAsync(cancellationToken)
+                : await _cdnPool.TakePrefillConnectionAsync(cancellationToken);
             DepotManifest manifest;
             Task<DepotManifest> downloadTask = null;
-            var returnConnectionImmediately = true;
-            var run = SteamPrefill.Api.PrefillRun.Current.Value;
-            IDisposable permit = null;
+            var serverIsDown = false;
+
+            // One request to the edge, holding a share of the run's request limit only while the edge is asked.
+            async Task<DepotManifest> SendAsync(string token)
+            {
+                var permit = run == null ? null : await run.Budget.AcquireAsync(run.OperationId, run.Options.MaxConcurrency, cancellationToken);
+                try
+                {
+                    // Called inside the try so that a client which throws before returning its task still gives
+                    // back its permit, and the connection is not lost with it.
+                    downloadTask = _downloadManifestAsync(depot, manifestRequestCode.Code, server, token);
+                    run?.Track(downloadTask);
+                    // Bounded so that a CDN edge which accepts the connection and then goes silent fails this
+                    // attempt instead of stalling the whole prefill.  A TimeoutException is a server fault, so
+                    // the edge is discarded below and the retry takes a different one.  Kept short because the
+                    // caller retries three times: a dead edge has to be given up on in the time a person will
+                    // wait, not three times the time one attempt is allowed.
+                    return await downloadTask.WaitAsync(TimeSpan.FromSeconds(20), cancellationToken);
+                }
+                // A server error or a timed out request is the server's fault, not the depot's.  508 is left to the
+                // caller's infinite loop check, as it means the network is misconfigured rather than the server
+                // being bad.
+                catch (Exception e) when (CdnPool.IsServerFault(e) && !cancellationToken.IsCancellationRequested)
+                {
+                    serverIsDown = true;
+                    throw;
+                }
+                finally
+                {
+                    if (permit != null)
+                    {
+                        // A request still running is held to the run's limit until it ends, unless this attempt gave
+                        // up on its edge: the retry on the next edge needs the permit after the 20 s bound, not after
+                        // SteamKit's own 60 s timeout for the abandoned request.
+                        if (downloadTask != null && !downloadTask.IsCompleted && !serverIsDown)
+                        {
+                            _ = downloadTask.ContinueWith(completed => { _ = completed.Exception; permit.Dispose(); },
+                                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                        }
+                        else permit.Dispose();
+                    }
+                }
+            }
+
             try
             {
-                if (run != null) permit = await run.Budget.AcquireAsync(run.OperationId, run.Options.MaxConcurrency, cancellationToken);
-                // Called inside the try so that a client which throws before returning its task still reaches
-                // the finally, and the connection is not lost with it.
-                downloadTask = DownloadAuthorizedManifestAsync(
-                    depot,
-                    manifestRequestCode.Code,
-                    server,
-                    cancellationToken);
-                run?.Track(downloadTask);
-                // Bounded so that a CDN edge which accepts the connection and then goes silent fails this
-                // attempt instead of stalling the whole prefill.  A TimeoutException is a server fault, so
-                // the edge is discarded below and the retry takes a different one.  Kept short because the
-                // caller retries three times: a dead edge has to be given up on in the time a person will
-                // wait, not three times the time one attempt is allowed.
-                manifest = await downloadTask.WaitAsync(TimeSpan.FromSeconds(20), cancellationToken);
+                var token = _cdnPool.GetCachedCdnAuthToken(depot.DepotId, server);
+                try
+                {
+                    manifest = await SendAsync(token);
+                }
+                catch (Exception e) when (CdnPool.IsForbidden(e))
+                {
+                    // The new token is an account request on Steam's one-at-a-time chain, so it is waited on with no
+                    // permit held and outside the edge's 20 s bound, as the chunk path does.
+                    token = await _cdnPool.GetCdnAuthTokenAsync(depot.ManifestRequestAppId, depot.DepotId, server,
+                        token, cancellationToken);
+                    if (string.IsNullOrWhiteSpace(token)) throw;
+                    _ansiConsole.LogMarkupVerbose($"Retrying CDN {Cyan(server.Host)} with depot authorization");
+                    manifest = await SendAsync(token);
+                }
                 if (manifest == null)
                 {
                     throw new ManifestException($"Unable to download manifest for depot {depot.Name} - {depot.DepotId}.  Manifest request received no response.");
                 }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            // Returning a down server would put it straight back on top of the stack for the retry to take again,
+            // which is how a single dead edge failed every download for the life of the process.  A 403, with no
+            // token to send or after a fresh one, is Steam refusing this account the depot, which is the same on
+            // every edge, so the edge is kept.
+            catch (Exception) when (serverIsDown)
             {
-                returnConnectionImmediately = false;
-                ReturnConnectionAfterCompletion(downloadTask, server);
-                throw;
-            }
-            // A server error or a timed out request is the server's fault, not the depot's. Returning it here
-            // would put it straight back on top of the stack for the retry to take again, which is how a single
-            // dead edge failed every download for the life of the process.  508 is left to the caller's infinite
-            // loop check, as it means the network is misconfigured rather than the server being bad.
-            // A 403 is only a failover reason after CDN-specific authorization was attempted.
-            catch (Exception e) when (CdnPool.IsServerFault(e) || CdnPool.IsForbidden(e))
-            {
-                returnConnectionImmediately = false;
-                if (downloadTask != null && !downloadTask.IsCompleted)
-                {
-                    ReturnConnectionAfterCompletion(downloadTask, server);
-                    throw new SteamConnectionException(SteamFailure.GameDetailsUnavailable, e) { Stage = "manifest" };
-                }
                 await _cdnPool.DiscardConnectionAsync(server, cancellationToken);
                 throw;
             }
-            finally
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && downloadTask is { IsCompleted: false })
             {
-                if (permit != null)
-                {
-                    if (downloadTask != null && !downloadTask.IsCompleted)
-                    {
-                        var lease = permit;
-                        _ = downloadTask.ContinueWith(completed => { _ = completed.Exception; lease.Dispose(); },
-                            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                    }
-                    else permit.Dispose();
-                }
-                if (returnConnectionImmediately)
-                {
-                    _cdnPool.ReturnConnection(server);
-                }
+                _cdnPool.GiveUpStatusRead(server);
+                ReturnConnectionAfterCompletion(downloadTask, server);
+                throw;
             }
+            catch (Exception)
+            {
+                _cdnPool.ReturnConnection(server);
+                throw;
+            }
+            _cdnPool.ReturnConnection(server);
 
             var protoManifest = new Manifest(manifest, depot);
             cancellationToken.ThrowIfCancellationRequested();
@@ -266,21 +315,6 @@ namespace SteamPrefill.Handlers
 
             protoManifest.SaveToFile(depot.ManifestFileName);
             return protoManifest;
-        }
-
-        private async Task<DepotManifest> DownloadAuthorizedManifestAsync(
-            DepotInfo depot, ulong code, Server server, CancellationToken cancellationToken)
-        {
-            var token = _cdnPool.GetCachedCdnAuthToken(depot.DepotId, server);
-            try { return await _downloadManifestAsync(depot, code, server, token); }
-            catch (Exception e) when (CdnPool.IsForbidden(e))
-            {
-                token = await _cdnPool.GetCdnAuthTokenAsync(depot.ManifestRequestAppId, depot.DepotId, server,
-                    token, cancellationToken);
-                if (string.IsNullOrWhiteSpace(token)) throw;
-                _ansiConsole.LogMarkupVerbose($"Retrying CDN {Cyan(server.Host)} with depot authorization");
-                return await _downloadManifestAsync(depot, code, server, token);
-            }
         }
 
         private void ReturnConnectionAfterCompletion(Task downloadTask, Server server)
@@ -314,12 +348,16 @@ namespace SteamPrefill.Handlers
         {
             // Adding an additional timeout to this SteamKit method.  I have a feeling that this is not properly timing out
             // for some users.  This is a small control call that returns a single number, so it gets the same 15 seconds
-            // the server list request gets, and it runs before the download on every one of the caller's three attempts.
+            // the server list request gets.  It is an account request, so a timeout means the Steam session stopped
+            // answering: it ends the run as a Steam failure rather than costing one of the caller's three attempts.
+            // SteamKit ends a job Steam never answers after 10 s as a canceled task, before this bound, so that cancel
+            // ends the run the same way; the bound covers a job that never ends.
             var request = _requestManifestCodeAsync(depot);
             SteamPrefill.Api.PrefillRun.Current.Value?.Track(request);
             ulong manifestRequestCode;
             try { manifestRequestCode = await request.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken); }
-            catch (TimeoutException exception) when (!request.IsCompleted)
+            catch (Exception exception) when ((exception is TimeoutException && !request.IsCompleted)
+                                              || (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested))
             {
                 throw new SteamConnectionException(SteamFailure.GameDetailsUnavailable, exception) { Stage = "manifest-code" };
             }
@@ -336,7 +374,7 @@ namespace SteamPrefill.Handlers
             };
         }
 
-        private bool ManifestIsCached(DepotInfo depot)
+        internal static bool ManifestIsCached(DepotInfo depot)
         {
             return !AppConfig.NoLocalCache && File.Exists(depot.ManifestFileName);
         }

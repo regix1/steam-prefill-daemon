@@ -65,24 +65,36 @@ SteamPrefill normally downloads every chunk when a depot manifest changes. This
 is the safest behavior because a LANCache may evict content independently of
 SteamPrefill. Operators with persistent caches can opt into chunk-level
 incremental prefill to request only chunks that were not present in the last
-successfully completed manifest:
+successfully completed manifest. Each `prefill` socket command carries two
+optional parameters, `mode` and `cacheGeneration`:
+
+- `mode` is one of `full`, `incremental`, `repair`, `dry-run` or `bootstrap`.
+  Absent means `full`. Any other value is refused with error code
+  `invalid-mode`.
+- `cacheGeneration` names the cache generation the run's baselines belong to.
+  Absent means `default`. It must be 1-64 characters from `A-Z a-z 0-9 . _ -`
+  and not `.` or `..`, because it names a folder; any other value is refused
+  with error code `invalid-cache-generation`.
+
+The LANCache Manager picks `mode` and `cacheGeneration` for each run. It does
+not send them yet, so until it does every run is full on the `default`
+generation.
 
 ```yaml
-environment:
-  PREFILL_MODE: incremental
-  PREFILL_CACHE_GENERATION: primary-cache-v1
 volumes:
   - ./config:/app/Config
 ```
 
 `/app/Config` must be persistent. The daemon stores one compact manifest per
-depot under `Config/incremental/depots`; no game payload is stored there. A new
-baseline is committed only after every queued chunk for the app has transferred
-successfully. Failed or cancelled runs leave the previous baseline intact.
+depot under `Config/incremental/<generation>/`; no game payload is stored
+there. A run under one generation never reads or deletes another generation's
+baselines. A new baseline is committed only after every queued chunk for the
+app has transferred successfully. Failed or canceled runs leave the previous
+baseline intact.
 
 The available modes are:
 
-| `PREFILL_MODE` | Behavior |
+| `mode` | Behavior |
 | --- | --- |
 | `full` | Download every chunk for a changed manifest. This is the default and preserves existing behavior. |
 | `incremental` | Compare the current and last successful manifests and request only newly introduced chunks. A depot without a baseline receives a full prefill. |
@@ -90,28 +102,37 @@ The available modes are:
 | `dry-run` | Calculate and report the incremental plan without downloading or changing a baseline. |
 | `bootstrap` | Seed baselines from successful legacy history, recovering an older manifest when possible, without downloading content. |
 
-The existing `--force` option always selects full mode for that run. This makes
-it suitable for an immediate cache repair without changing container settings.
+`force=true` (or `--force`) selects full mode for a `full`, `incremental` or
+`repair` run, so it can serve as an immediate cache repair without changing
+the mode of later runs. A `dry-run` or `bootstrap` run keeps its mode under
+`force=true` and downloads nothing; force only stops it from treating an app
+as already up to date, so it plans or bootstraps every app.
 
 ### Safe rollout and maintenance
 
-1. Keep `PREFILL_MODE=full` for the first successful prefill, or use
-   `PREFILL_MODE=bootstrap` to migrate existing successful-history data without
-   a download. Bootstrap may need Steam to retain the historical manifest; if
-   it cannot recover one, it reports the full gap and does not invent a
-   baseline.
-2. Switch to `PREFILL_MODE=incremental` for scheduled update checks.
-3. Schedule an occasional `repair` or `--force` run to re-request content that
-   LANCache may have evicted. The appropriate interval depends on the cache's
-   retention and available storage.
-4. Change `PREFILL_CACHE_GENERATION` after clearing, replacing, or materially
-   migrating the LANCache. A generation mismatch invalidates all old baselines;
-   the next incremental run safely performs a full prefill per depot.
+1. Use `mode=full` for the first successful prefill, or `mode=bootstrap` to
+   migrate existing successful-history data without a download. Bootstrap may
+   need Steam to retain the historical manifest; if it cannot recover one, it
+   reports the full gap and does not invent a baseline.
+2. Use `mode=incremental` for scheduled update checks.
+3. Schedule an occasional `mode=repair` or `force=true` run to re-request
+   content that LANCache may have evicted. The appropriate interval depends on
+   the cache's retention and available storage.
+4. Use a new `cacheGeneration` after clearing, replacing, or materially
+   migrating the LANCache. The new generation starts with no baselines, but
+   the success history that marks an app up to date (which depot manifests
+   were downloaded) is shared by every generation. In any mode, an app whose
+   current manifests were downloaded before is still treated as up to date
+   and downloads nothing, unless the run sends `force=true` or its own
+   `cachedDepots` list, which replaces that history for the run. Send
+   `force=true` for the first run under the new generation, not
+   `mode=bootstrap`, which seeds the new generation's baselines from that
+   shared history of the old LANCache.
 
 Incremental state records what SteamPrefill successfully requested; it cannot
 prove that LANCache still retains every recorded chunk. Do not use incremental
 mode without a repair schedule and a cache-generation policy. To roll back,
-set `PREFILL_MODE=full`; the legacy success history remains compatible and no
+send `mode=full`; the legacy success history remains compatible and no
 database migration is required.
 
 ## Requirements

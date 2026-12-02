@@ -13,13 +13,22 @@ namespace SteamPrefill.Handlers.Steam
         private readonly int _maxRetries = 3;
         private readonly HashSet<string> _discardedHosts = new HashSet<string>();
         private readonly HashSet<Server> _borrowed = new();
+        // The borrowed servers a status read holds, also one whose read was given up on while its download still runs.
+        private readonly HashSet<Server> _statusReads = new();
+        // The servers of status reads given up on while their manifest download still runs; no take waits for them.
+        private readonly HashSet<Server> _givenUpStatusReads = new HashSet<Server>();
+        // Completed and replaced, under _sync, whenever a server comes back or a status read lets one go.
+        private TaskCompletionSource _statusReadTurn = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _sync = new();
+        private bool _refilling;
         private Task _refill = Task.CompletedTask;
         private Task<Server[]> _serverRequest;
         private readonly Func<uint, uint, string, Task<(string Token, DateTime Expiration)>> _requestCdnAuthTokenAsync;
         private readonly TimeProvider _clock = TimeProvider.System;
         private readonly Dictionary<(uint DepotId, string Host), (string Token, DateTime Expiration)> _authorizations = new();
         private readonly Dictionary<(uint DepotId, string Host), Task<string>> _authorizationRequests = new();
+        // Per host, the CDN-token requests that failed in a row since Steam last answered one or the server was taken.
+        private readonly Dictionary<string, int> _failedTokenRequests = new Dictionary<string, int>();
         private readonly object _authorizationSync = new();
 
         public ConcurrentStack<Server> AvailableServerEndpoints = new ConcurrentStack<Server>();
@@ -67,6 +76,18 @@ namespace SteamPrefill.Handlers.Steam
                     && value.Expiration > _clock.GetUtcNow().UtcDateTime.AddMinutes(1) ? value.Token : null;
         }
 
+        internal int TokenRequestsFailedInARow(Server server)
+        {
+            if (server.Host == null)
+            {
+                return 0;
+            }
+            lock (_authorizationSync)
+            {
+                return _failedTokenRequests.GetValueOrDefault(server.Host);
+            }
+        }
+
         public Task<string> GetCdnAuthTokenAsync(uint appId, uint depotId, Server server, CancellationToken cancellationToken = default)
             => GetCdnAuthTokenAsync(appId, depotId, server, null, cancellationToken);
 
@@ -93,26 +114,41 @@ namespace SteamPrefill.Handlers.Steam
                 }
             }
             // One Steam request per host/depot, independent of any individual chunk's cancellation.
-            if (completion != null) _ = FetchAuthorizationAsync(appId, depotId, server.Host, completion);
+            if (completion != null) _ = FetchAuthorizationAsync(appId, depotId, server.Host, rejectedToken, completion);
             return await request.WaitAsync(cancellationToken);
         }
 
-        private async Task FetchAuthorizationAsync(uint appId, uint depotId, string host, TaskCompletionSource<string> completion)
+        private async Task FetchAuthorizationAsync(uint appId, uint depotId, string host, string rejectedToken,
+            TaskCompletionSource<string> completion)
         {
             var key = (depotId, host);
             try
             {
                 var value = await _requestCdnAuthTokenAsync(appId, depotId, host);
+                // Steam handing back the token the edge just refused would be asked for again on every later 403 for
+                // this key, so the key is stored as refused, a blank token, until that token's own expiry.
+                if (rejectedToken != null && value.Token == rejectedToken) value = (null, value.Expiration);
                 lock (_authorizationSync)
                 {
                     _authorizations[key] = value;
                     _authorizationRequests.Remove(key);
+                    if (host != null)
+                    {
+                        _failedTokenRequests.Remove(host);
+                    }
                 }
                 completion.TrySetResult(value.Expiration > _clock.GetUtcNow().UtcDateTime ? value.Token : null);
             }
             catch (Exception error)
             {
-                lock (_authorizationSync) _authorizationRequests.Remove(key);
+                lock (_authorizationSync)
+                {
+                    _authorizationRequests.Remove(key);
+                    if (host != null)
+                    {
+                        _failedTokenRequests[host] = _failedTokenRequests.GetValueOrDefault(host) + 1;
+                    }
+                }
                 completion.TrySetException(error);
             }
         }
@@ -129,57 +165,78 @@ namespace SteamPrefill.Handlers.Steam
             lock (_sync)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (_refill.IsCompleted)
-                    _refill = Task.Run(() => PopulateAsync(CancellationToken.None), CancellationToken.None);
+                StartRefillUnderLock();
                 refill = _refill;
             }
             SteamPrefill.Api.PrefillRun.Current.Value?.Track(refill);
             await refill.WaitAsync(cancellationToken);
         }
 
+        private void StartRefillUnderLock()
+        {
+            if (!_refilling)
+            {
+                _refilling = true;
+                _refill = Task.Run(() => PopulateAsync(CancellationToken.None), CancellationToken.None);
+            }
+        }
+
         private async Task PopulateAsync(CancellationToken cancellationToken)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (AvailableServerEndpoints.Count >= _minimumServerCount)
+            try
             {
-                return;
-            }
-
-            _ansiConsole.LogMarkupVerbose($"Requesting available CDNs. Pool currently has {LightYellow(AvailableServerEndpoints.Count)} servers available," +
-                                          $" below the desired count of {Cyan(_minimumServerCount)}");
-
-            var retryCount = 0;
-            var statusMessageBase = White(" Getting available CDN Servers... ");
-            await _ansiConsole.StatusSpinner().StartAsync(statusMessageBase, async task =>
-            {
-                while (AvailableServerEndpoints.Count < _minimumServerCount && retryCount <= _maxRetries)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (AvailableServerEndpoints.Count >= _minimumServerCount)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    await RequestSteamCdnServersAsync(cancellationToken);
-
-                    // Condition prevents the retry message from being displayed on the first run.
-                    var retryMessage = retryCount > 0 ? LightYellow($"Retrying {retryCount}") : "";
-                    task.Status($"{statusMessageBase} {retryMessage}");
-                    await Task.Delay(retryCount * 250, cancellationToken);
-
-                    retryCount++;
+                    return;
                 }
-            });
 
-            if (retryCount >= _maxRetries && AvailableServerEndpoints.Empty())
-            {
-                throw new CdnExhaustionException("Request for Steam CDN servers timed out!");
+                _ansiConsole.LogMarkupVerbose($"Requesting available CDNs. Pool currently has {LightYellow(AvailableServerEndpoints.Count)} servers available," +
+                                              $" below the desired count of {Cyan(_minimumServerCount)}");
+
+                var retryCount = 0;
+                var statusMessageBase = White(" Getting available CDN Servers... ");
+                await _ansiConsole.StatusSpinner().StartAsync(statusMessageBase, async task =>
+                {
+                    while (AvailableServerEndpoints.Count < _minimumServerCount && retryCount <= _maxRetries)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        await RequestSteamCdnServersAsync(cancellationToken);
+
+                        // Condition prevents the retry message from being displayed on the first run.
+                        var retryMessage = retryCount > 0 ? LightYellow($"Retrying {retryCount}") : "";
+                        task.Status($"{statusMessageBase} {retryMessage}");
+                        await Task.Delay(retryCount * 250, cancellationToken);
+
+                        retryCount++;
+                    }
+                });
+
+                if (retryCount >= _maxRetries && AvailableServerEndpoints.Empty())
+                {
+                    throw new CdnExhaustionException("Request for Steam CDN servers timed out!");
+                }
+                if (AvailableServerEndpoints.Empty())
+                {
+                    throw new CdnExhaustionException("Unable to get available CDN servers from Steam!");
+                }
+
+                lock (_sync)
+                {
+                    AvailableServerEndpoints = AvailableServerEndpoints
+                                               // "CDN" type servers always have a load of 0, seem to be the fastest
+                                               .OrderByDescending(e => e.Load)
+                                               .ToConcurrentStack();
+                }
             }
-            if (AvailableServerEndpoints.Empty())
+            finally
             {
-                throw new CdnExhaustionException("Unable to get available CDN servers from Steam!");
+                lock (_sync)
+                {
+                    _refilling = false;
+                    PassStatusReadTurn();
+                }
             }
-
-            lock (_sync) AvailableServerEndpoints = AvailableServerEndpoints
-                                       // "CDN" type servers always have a load of 0, seem to be the fastest
-                                       .OrderByDescending(e => e.Load)
-                                       .ToConcurrentStack();
-
         }
 
         private async Task RequestSteamCdnServersAsync(CancellationToken cancellationToken)
@@ -220,6 +277,7 @@ namespace SteamPrefill.Handlers.Steam
                     AvailableServerEndpoints = AvailableServerEndpoints
                                                 .DistinctBy(e => e.Host)
                                                 .ToConcurrentStack();
+                    PassStatusReadTurn();
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -259,9 +317,90 @@ namespace SteamPrefill.Handlers.Steam
                 }
 
                 _borrowed.Add(server);
+                if (server.Host != null)
+                {
+                    lock (_authorizationSync)
+                    {
+                        _failedTokenRequests.Remove(server.Host);
+                    }
+                }
                 _ansiConsole.LogMarkupVerbose($"Using CDN {Cyan(server.Host)}");
                 return server;
             }
+        }
+
+        /// <summary>
+        /// Takes a server for a prefill download or manifest read.  While the pool is empty and a live status read
+        /// holds a server or a pool refill is running, waits for a server to come back rather than failing at once.
+        /// </summary>
+        /// <exception cref="CdnExhaustionException">If no servers are available for use, this exception will be thrown.</exception>
+        public async Task<Server> TakePrefillConnectionAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                Task turn;
+                lock (_sync)
+                {
+                    if (!AvailableServerEndpoints.IsEmpty || (!_refilling && _statusReads.Count == _givenUpStatusReads.Count))
+                    {
+                        return TakeConnection();
+                    }
+                    turn = _statusReadTurn.Task;
+                }
+                await turn.WaitAsync(cancellationToken);
+            }
+        }
+
+        /// <summary>
+        /// Takes a server for a status read, a cache check or a size estimate.  While another status read holds a
+        /// server, a status read leaves the pool's last server to a prefill download and waits only while a live
+        /// status read or pool refill can still return one; given-up reads whose abandoned downloads still run are
+        /// not waited on.  Return the server with <seealso cref="ReturnConnection"/> or <seealso cref="DiscardConnectionAsync"/>.
+        /// </summary>
+        /// <exception cref="CdnExhaustionException">If no servers are available for use, this exception will be thrown.</exception>
+        public async Task<Server> TakeStatusReadConnectionAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                Task turn;
+                lock (_sync)
+                {
+                    if (AvailableServerEndpoints.Count > 1 || (_statusReads.Count == 0 && !AvailableServerEndpoints.IsEmpty))
+                    {
+                        var server = TakeConnection();
+                        _statusReads.Add(server);
+                        return server;
+                    }
+                    if (!_refilling && _statusReads.Count == _givenUpStatusReads.Count)
+                    {
+                        throw new CdnExhaustionException("Available Steam CDN servers exhausted!  No more servers available to retry!  Try again in a few minutes");
+                    }
+                    turn = _statusReadTurn.Task;
+                }
+                await turn.WaitAsync(cancellationToken);
+            }
+        }
+
+        /// <summary>
+        /// Marks a canceled status read's server as given up on while its abandoned manifest download finishes, so
+        /// waiting takes stop waiting on it while the pool's last server remains reserved for prefills.
+        /// </summary>
+        public void GiveUpStatusRead(Server server)
+        {
+            lock (_sync)
+            {
+                if (_statusReads.Contains(server))
+                {
+                    _givenUpStatusReads.Add(server);
+                    PassStatusReadTurn();
+                }
+            }
+        }
+
+        private void PassStatusReadTurn()
+        {
+            _statusReadTurn.TrySetResult();
+            _statusReadTurn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         /// <summary>
@@ -274,8 +413,13 @@ namespace SteamPrefill.Handlers.Steam
             lock (_sync)
             {
                 _borrowed.Remove(server);
+                _statusReads.Remove(server);
+                _givenUpStatusReads.Remove(server);
                 if (!_discardedHosts.Contains(server.Host) && !AvailableServerEndpoints.Contains(server))
+                {
                     AvailableServerEndpoints.Push(server);
+                }
+                PassStatusReadTurn();
             }
         }
 
@@ -289,12 +433,33 @@ namespace SteamPrefill.Handlers.Steam
         public async Task DiscardConnectionAsync(Server server, CancellationToken cancellationToken = default)
         {
             _ansiConsole.LogMarkupVerbose($"Dropping CDN {Cyan(server.Host)}, it is not answering");
+            Task refill;
             lock (_sync)
             {
                 _borrowed.Remove(server);
                 _discardedHosts.Add(server.Host);
+                var wasStatusRead = _statusReads.Remove(server);
+                _givenUpStatusReads.Remove(server);
+                StartRefillUnderLock();
+                refill = _refill;
+                if (wasStatusRead)
+                {
+                    PassStatusReadTurn();
+                }
             }
-            await PopulateAvailableServersAsync(cancellationToken);
+            SteamPrefill.Api.PrefillRun.Current.Value?.Track(refill);
+            try
+            {
+                await refill.WaitAsync(cancellationToken);
+            }
+            catch (Exception error)
+            {
+                // The caller is ending on a failure of its own, which a failed top-up must not replace: a canceled
+                // caller ends canceled even when the refill had already failed.  A pool the refill left empty is
+                // reported by the next take.
+                cancellationToken.ThrowIfCancellationRequested();
+                FileLogger.LogException("Refilling the CDN pool failed", error);
+            }
         }
 
         public static bool IsForbidden(Exception exception)

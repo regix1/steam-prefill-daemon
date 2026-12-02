@@ -2,12 +2,24 @@
 {
     public sealed class DownloadArguments
     {
-        private int _maxConcurrentRequests = AppConfig.MaxConcurrencyOverride ?? 30;
+        private int _maxConcurrentRequests = AppConfig.MaxConcurrencyOverride ?? 128;
 
         /// <summary>
-        /// When set to true, always run the download, regardless of if the app has been previously downloaded.
+        /// When set to true, always run the download, regardless of if the app has been previously downloaded, except in a
+        /// dry run or a bootstrap, which send no chunks.
         /// </summary>
         public bool Force { get; set; }
+
+        /// <summary>
+        /// How chunks are planned against the last successful baseline.  <see cref="Force"/> selects full mode, except
+        /// for a dry run or a bootstrap, which keep their mode.
+        /// </summary>
+        public IncrementalPrefillMode Mode { get; set; } = IncrementalPrefillMode.Full;
+
+        /// <summary>
+        /// The cache generation whose baselines this run reads and writes.
+        /// </summary>
+        public string CacheGeneration { get; set; } = AppConfig.DefaultCacheGeneration;
 
         /// <summary>
         /// Determines which unit to display the download speed in.
@@ -15,11 +27,10 @@
         public TransferSpeedUnit TransferSpeedUnit { get; set; } = TransferSpeedUnit.Bits;
 
         /// <summary>
-        /// Limits the maximum number of requests that can be in flight at any one time.  Does not guarantee there will always be 30,
-        /// it is just an upper limit.
+        /// Limits the maximum number of requests that can be in flight at any one time.  Does not guarantee there will always be that
+        /// many, it is just an upper limit.
         ///
-        /// The default of 30 was found to be a good middle ground for maximum throughput. It also minimizes the potential for SteamPrefill to
-        /// choke out any other downloads on the network, without having to require users setup QoS themselves.
+        /// The default of 128 is the most the prefill protocol allows, the same limit the daemon uses when a run picks none.
         /// </summary>
         public int MaxConcurrentRequests
         {
