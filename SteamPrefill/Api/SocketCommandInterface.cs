@@ -1036,7 +1036,7 @@ public sealed class SocketCommandInterface : IDisposable
                 {
                     RunId = request.Id,
                     DaemonInstanceId = _protocol.DaemonInstanceId,
-                    State = admission.Replayed ? admission.Operation!.State : "started",
+                    State = admission.Replayed ? admission.Operation!.State : "running",
                     Operation = admission.Operation
                 } : null
             });
@@ -1518,7 +1518,7 @@ public sealed class SocketCommandInterface : IDisposable
                         .Select(depot => new DepotManifestUpdateInfo { DepotId = depot.DepotId, ManifestId = depot.ManifestId, TotalBytes = depot.TotalBytes }).ToList();
                     var outcome = result switch
                     {
-                        AppDownloadResult.Success => "success",
+                        AppDownloadResult.Success => "completed",
                         AppDownloadResult.AlreadyUpToDate => "already_cached",
                         AppDownloadResult.Failed => "failed",
                         _ => "skipped"

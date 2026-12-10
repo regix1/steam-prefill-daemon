@@ -94,7 +94,7 @@ public sealed class CacheCommitTests
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, "success.json");
         var progress = new RunProgress("operation", "instance", new RunOptions { AppIds = new[] { "100" }, MaxConcurrency = 1 });
-        var item = new RunItemSnapshot { AppId = "100", Name = "Game", State = "completed", Result = "success", TotalBytes = 3, BytesTransferred = 3 };
+        var item = new RunItemSnapshot { AppId = "100", Name = "Game", State = "completed", Result = "completed", TotalBytes = 3, BytesTransferred = 3 };
         var first = new DepotInfo(new KeyValue("101"), 100) { ManifestId = 1 };
         var second = new DepotInfo(new KeyValue("102"), 100) { ManifestId = 2 };
         var replaced = 0;

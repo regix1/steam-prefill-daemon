@@ -530,7 +530,7 @@
                             AppId = appInfo.AppId.ToString(System.Globalization.CultureInfo.InvariantCulture),
                             Name = appInfo.Name,
                             State = "completed",
-                            Result = "success",
+                            Result = "completed",
                             TotalBytes = appDownloadInfo.TotalBytes,
                             BytesTransferred = run.Bytes(appInfo.AppId.ToString(System.Globalization.CultureInfo.InvariantCulture))
                         };

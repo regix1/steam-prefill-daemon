@@ -8,7 +8,7 @@ namespace SteamPrefill.Api
         public bool Success { get; init; } = true;
         public required string RunId { get; init; }
         public required string DaemonInstanceId { get; init; }
-        public string State { get; init; } = "started";
+        public string State { get; init; } = "running";
         public LancachePrefill.Common.RunSnapshot? Operation { get; init; }
     }
 
@@ -35,7 +35,7 @@ namespace SteamPrefill.Api
     {
         public required string AppId { get; init; }
         public string? Name { get; init; }
-        public string State { get; init; } = "pending";
+        public string State { get; init; } = "queued";
         public string? Result { get; init; }
         public string? Reason { get; init; }
         public long Sequence { get; init; }

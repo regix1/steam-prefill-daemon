@@ -95,7 +95,9 @@ public sealed class ConcurrentPrefillTests
                 }
             }).ToArray();
             var owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface).GetField("_prefillOperation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(commands)!;
-            Assert.True((await InvokeAsync(commands, starts[0])).Success);
+            var firstStart = await InvokeAsync(commands, starts[0]);
+            Assert.True(firstStart.Success);
+            Assert.Equal("running", Assert.IsType<PrefillStart>(firstStart.Data).State);
             var changed = new CommandRequest { Id = ids[0], Type = "prefill", Parameters = new(starts[0].Parameters!) };
             changed.Parameters["force"] = "false";
             Assert.Equal("operation-conflict", (await InvokeAsync(commands, changed)).ErrorCode);
@@ -112,7 +114,12 @@ public sealed class ConcurrentPrefillTests
                 Assert.Equal("skippedOverlap", owner.GetOperation(duplicate.Id)!.Reason);
                 Assert.Equal(1, sent[0]);
             }
-            foreach (var start in starts.Skip(1)) Assert.True((await InvokeAsync(commands, start)).Success);
+            foreach (var start in starts.Skip(1))
+            {
+                var reply = await InvokeAsync(commands, start);
+                Assert.True(reply.Success);
+                Assert.Equal("running", Assert.IsType<PrefillStart>(reply.Data).State);
+            }
             await Task.WhenAll(entered.Select(signal => signal.Task)).WaitAsync(TimeSpan.FromSeconds(5));
             starts[1].Parameters!["appIds"] = "[999]";
             starts[1].Parameters!["force"] = "false";
@@ -160,7 +167,7 @@ public sealed class ConcurrentPrefillTests
                 Assert.Equal(3, page.Operation.BytesTransferred);
                 Assert.True(page.Options.Force);
                 Assert.Equal(1, page.Options.MaxConcurrency);
-                Assert.Equal("success", Assert.Single(page.Items).Result);
+                Assert.Equal("completed", Assert.Single(page.Items).Result);
                 Assert.Single(page.Items[0].Depots!);
             }
 
