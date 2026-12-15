@@ -65,7 +65,7 @@ public sealed class StatusReadsBesideAStalledManifestReadTests
     public async Task TheDeadlineDuringTheSizing_KeepsEveryAppsOutdatedOutcome()
     {
         var apps = Enumerable.Range(0, 7).Select(index => (uint)(4100 + index * 10)).ToList();
-        using var edge = new StalledEdge(apps, apps);
+        await using var edge = new StalledEdge(apps, apps);
         var check = edge.CheckAsync(apps);
         Assert.True(await AnswersInTimeAsync(edge.StalledRead.Task), "the check sent no manifest download");
 
@@ -82,7 +82,7 @@ public sealed class StatusReadsBesideAStalledManifestReadTests
 
     private static async Task<string?> CanceledReadCaseAsync(Read first, Read next, bool nextStartsBeforeTheCancel)
     {
-        using var edge = new StalledEdge([StalledApp, AnsweredApp], [StalledApp]);
+        await using var edge = new StalledEdge([StalledApp, AnsweredApp], [StalledApp]);
         using var stop = new CancellationTokenSource();
         using var nextStop = new CancellationTokenSource();
         var firstRead = first == Read.CacheCheck
@@ -116,7 +116,7 @@ public sealed class StatusReadsBesideAStalledManifestReadTests
 
     private static async Task<string?> StalledBesideCaseAsync(Read stalledIn, bool stalledAsksFirst)
     {
-        using var edge = new StalledEdge([StalledApp, AnsweredApp], [StalledApp]);
+        await using var edge = new StalledEdge([StalledApp, AnsweredApp], [StalledApp]);
         // The app that asks second asks for its manifest code only once the first app's manifest download is out.
         if (stalledAsksFirst) edge.HoldManifestCode(AnsweredApp, edge.StalledRead.Task);
         else edge.HoldManifestCode(StalledApp, edge.AnsweredRead.Task);
@@ -159,7 +159,7 @@ public sealed class StatusReadsBesideAStalledManifestReadTests
 
     // Outdated apps with baselines on a test clock.  The edge never answers a manifest download of a stalled app's depot,
     // until the test fails it, and answers every other one at once with one 3-byte chunk the baseline lacks.
-    private sealed class StalledEdge : IDisposable
+    private sealed class StalledEdge : IAsyncDisposable
     {
         private readonly TaskCompletionSource<DepotManifest> _stalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Dictionary<uint, uint> _depotOfApp = new();
@@ -205,10 +205,12 @@ public sealed class StatusReadsBesideAStalledManifestReadTests
         internal Task<CacheStatusResult> CheckAsync(IReadOnlyCollection<uint> apps, CancellationToken cancellationToken = default) =>
             Harness.CheckOutdatedAsync(apps, Clock.GetUtcNow().AddMinutes(5), Generation, cancellationToken);
 
-        public void Dispose()
+        // The harness dispose blocks until a continuation posted to the test's sync context runs, and that context has
+        // one worker per core. Cases that dispose at the same time on it can hold every worker, so it runs off that context.
+        public async ValueTask DisposeAsync()
         {
             FailStalledReads();
-            Harness.Dispose();
+            await Task.Run(Harness.Dispose);
         }
     }
 }
