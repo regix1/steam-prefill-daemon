@@ -432,6 +432,19 @@ public sealed class SteamPrefillApi : IDisposable
         return ClearCache();
     }
 
+    private static (int FileCount, long TotalBytes)? GetCacheStats()
+    {
+        var tempDir = new DirectoryInfo(AppConfig.TempDir);
+        if (!tempDir.Exists)
+            return null;
+
+        // The daemon's own log lives in this folder but is not cache.
+        List<FileInfo> tempFiles = tempDir.EnumerateFiles("*.*", SearchOption.AllDirectories)
+            .Where(file => file.FullName != FileLogger.LogFilePath)
+            .ToList();
+        return (tempFiles.Count, tempFiles.Sum(e => e.Length));
+    }
+
     // A test replaces the delete to fail it: the folder is a fixed path, and the daemon runs as root.
     internal static Action<string, bool> DeleteDirectory { get; set; } = Directory.Delete;
 
@@ -442,9 +455,8 @@ public sealed class SteamPrefillApi : IDisposable
     /// <returns>Cache clear result with file count and total size cleared</returns>
     public static ClearCacheResult ClearCache()
     {
-        var tempDir = new DirectoryInfo(AppConfig.TempDir);
-
-        if (!tempDir.Exists)
+        (int FileCount, long TotalBytes)? stats = GetCacheStats();
+        if (stats is not { FileCount: > 0 })
         {
             return new ClearCacheResult
             {
@@ -455,24 +467,19 @@ public sealed class SteamPrefillApi : IDisposable
             };
         }
 
-        var tempFiles = tempDir.EnumerateFiles("*.*", SearchOption.AllDirectories).ToList();
-        var totalBytes = tempFiles.Sum(e => e.Length);
-        var fileCount = tempFiles.Count;
-
-        if (fileCount == 0)
-        {
-            return new ClearCacheResult
-            {
-                Success = true,
-                FileCount = 0,
-                BytesCleared = 0,
-                Message = "Cache directory is already empty"
-            };
-        }
+        (int fileCount, long totalBytes) = stats.Value;
 
         try
         {
-            DeleteDirectory(tempDir.FullName, true);
+            try
+            {
+                DeleteDirectory(AppConfig.TempDir, true);
+            }
+            // The log goes with the cache. A line logged during the delete writes the log back, and then only the folder
+            // itself cannot be removed; every cache file is already gone.
+            catch (IOException) when (Directory.EnumerateFileSystemEntries(AppConfig.TempDir).All(entry => entry == FileLogger.LogFilePath))
+            {
+            }
             // Recreate the temp directory so future operations can use it
             Directory.CreateDirectory(AppConfig.TempDir);
             var clearedSize = ByteSize.FromBytes(totalBytes);
@@ -501,9 +508,8 @@ public sealed class SteamPrefillApi : IDisposable
     /// </summary>
     public static ClearCacheResult GetCacheInfo()
     {
-        var tempDir = new DirectoryInfo(AppConfig.TempDir);
-
-        if (!tempDir.Exists)
+        (int FileCount, long TotalBytes)? stats = GetCacheStats();
+        if (stats == null)
         {
             return new ClearCacheResult
             {
@@ -514,16 +520,15 @@ public sealed class SteamPrefillApi : IDisposable
             };
         }
 
-        var tempFiles = tempDir.EnumerateFiles("*.*", SearchOption.AllDirectories).ToList();
-        var totalBytes = tempFiles.Sum(e => e.Length);
+        (int fileCount, long totalBytes) = stats.Value;
         var cacheSize = ByteSize.FromBytes(totalBytes);
 
         return new ClearCacheResult
         {
             Success = true,
-            FileCount = tempFiles.Count,
+            FileCount = fileCount,
             BytesCleared = totalBytes,
-            Message = $"Cache contains {tempFiles.Count} files ({cacheSize.ToDecimalString()})"
+            Message = $"Cache contains {fileCount} files ({cacheSize.ToDecimalString()})"
         };
     }
 

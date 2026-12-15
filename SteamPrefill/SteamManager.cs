@@ -567,20 +567,45 @@
             List<uint> selectedAppIds = tuiAppModels.Where(e => e.IsSelected)
                                                     .Select(e => UInt32.Parse(e.AppId))
                                                     .ToList();
-            File.WriteAllText(AppConfig.UserSelectedAppsPath, JsonSerializer.Serialize(selectedAppIds, SerializationContext.Default.ListUInt32));
+            string json = JsonSerializer.Serialize(selectedAppIds, SerializationContext.Default.ListUInt32);
+            lock (SelectedAppsLock)
+            {
+                // A reader sees the old file or the new one whole, never a half-written one.
+                string tempPath = AppConfig.UserSelectedAppsPath + ".tmp";
+                try
+                {
+                    File.WriteAllText(tempPath, json);
+                    File.Move(tempPath, AppConfig.UserSelectedAppsPath, overwrite: true);
+                }
+                catch
+                {
+                    // A failed save leaves no partial copy in the config folder.
+                    if (File.Exists(tempPath)) File.Delete(tempPath);
+                    throw;
+                }
+            }
 
             _ansiConsole.LogMarkupLine($"Selected {Magenta(selectedAppIds.Count)} apps to prefill!  ");
         }
 
         public List<uint> LoadPreviouslySelectedApps()
         {
-            if (!File.Exists(AppConfig.UserSelectedAppsPath))
+            string json;
+            lock (SelectedAppsLock)
             {
-                return new List<uint>();
+                if (!File.Exists(AppConfig.UserSelectedAppsPath))
+                {
+                    return new List<uint>();
+                }
+
+                json = File.ReadAllText(AppConfig.UserSelectedAppsPath);
             }
 
-            return JsonSerializer.Deserialize(File.ReadAllText(AppConfig.UserSelectedAppsPath), SerializationContext.Default.ListUInt32);
+            return JsonSerializer.Deserialize(json, SerializationContext.Default.ListUInt32);
         }
+
+        // The socket server handles clients concurrently, so saves and reads of the selection file take turns.
+        private static readonly object SelectedAppsLock = new object();
 
         /// <summary>
         /// Populates the internal cache with externally provided cached depot manifest data.
