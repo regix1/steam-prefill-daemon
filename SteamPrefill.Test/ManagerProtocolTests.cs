@@ -89,15 +89,17 @@ public sealed class ManagerProtocolTests
         Assert.Equal("invalid-concurrency", answer.ErrorCode);
     }
 
-    [Fact(Timeout = 60_000)]
-    public async Task GameWithNoDepotForTheChosenSystemAnswersUnsupportedOs()
+    [Theory(Timeout = 60_000)]
+    [InlineData("macos")]
+    [InlineData("newsystem")]
+    public async Task GameWithNoDepotForTheChosenSystemAnswersUnsupportedOs(string system)
     {
         using var harness = new ManagerHarness();
         var game = harness.AddGame(4102);
-        // The game's one depot ships only for macOS, and the estimate asks for Windows.
+        // The game's one depot ships only for a system other than Windows, and the estimate asks for Windows.
         var macOnly = new KeyValue((4102 + 1).ToString(System.Globalization.CultureInfo.InvariantCulture))
         {
-            Children = { new KeyValue("config") { Children = { new KeyValue("oslist", "macos") } } }
+            Children = { new KeyValue("config") { Children = { new KeyValue("oslist", system) } } }
         };
         game.Depots.Clear();
         game.Depots.Add(new DepotInfo(macOnly, 4102) { ManifestId = 2 });

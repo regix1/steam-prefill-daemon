@@ -40,7 +40,9 @@
         {
             long seconds;
 
-            if (long.TryParse(keyValue.Value, out seconds) == false)
+            if (long.TryParse(keyValue.Value, out seconds) == false
+                || seconds < DateTimeOffset.MinValue.ToUnixTimeSeconds()
+                || seconds > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
             {
                 return null;
             }

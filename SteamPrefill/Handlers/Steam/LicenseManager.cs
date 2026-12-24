@@ -2,8 +2,8 @@
 {
     public sealed class LicenseManager
     {
-        private readonly SteamApps _steamAppsApi;
         private readonly Steam3Session _session;
+        private readonly Func<List<PICSRequest>, Task<AsyncJobMultiple<PICSProductInfoCallback>.ResultSet>> _requestProductsAsync;
         private readonly object _sync = new();
 
         /// <summary>
@@ -16,9 +16,22 @@
         public List<uint> AllOwnedAppIds { get { lock (_sync) return _userLicenses.OwnedAppIds.ToList(); } }
 
         public LicenseManager(SteamApps steamAppsApi, Steam3Session session = null)
+            : this(session, packageRequests =>
+            {
+                AsyncJobMultiple<PICSProductInfoCallback> job = steamAppsApi.PICSGetProductInfo(new List<PICSRequest>(), packageRequests);
+                Task<AsyncJobMultiple<PICSProductInfoCallback>.ResultSet> task = job.ToTask();
+                SteamPrefill.Handlers.AppInfoHandler.LimitJobTimeout(job, task);
+                return task;
+            })
         {
-            _steamAppsApi = steamAppsApi;
+        }
+
+        internal LicenseManager(
+            Steam3Session session,
+            Func<List<PICSRequest>, Task<AsyncJobMultiple<PICSProductInfoCallback>.ResultSet>> requestProductsAsync)
+        {
             _session = session;
+            _requestProductsAsync = requestProductsAsync;
         }
 
         /// <summary>
@@ -61,7 +74,11 @@
             // Some packages require an access token in order to request their apps/depot list
             var packageRequests = nonExpiredLicenses.Select(e => new PICSRequest(e.PackageID, e.AccessToken)).ToList();
 
-            var jobResult = await _session.RequestAsync(() => _steamAppsApi.PICSGetProductInfo(new List<PICSRequest>(), packageRequests).ToTask(), _session.AuthLostToken);
+            AsyncJobMultiple<PICSProductInfoCallback>.ResultSet jobResult = await _session.SendTimedAsync(() => _requestProductsAsync(packageRequests), SteamPrefill.Handlers.AppInfoHandler.MetadataRequestTimeout, _session.AuthLostToken);
+            if (!jobResult.Complete)
+            {
+                throw new SteamConnectionException(SteamFailure.GameDetailsUnavailable);
+            }
             var packageInfos = jobResult.Results.SelectMany(e => e.Packages)
                                         .Select(e => e.Value)
                                         .Select(e => new Package(e.KeyValues))
@@ -75,8 +92,8 @@
                                                       .ToDictionary(e => e.PackageID, e => e.TimeCreated);
             foreach (var package in packageInfos)
             {
-                // Removing any free weekends that are no longer active
-                if (package.IsFreeWeekend && package.FreeWeekendHasExpired)
+                // Removing any free weekends that are no longer active, unless a license for the package was created after it ended.
+                if (package.IsFreeWeekend && package.FreeWeekendHasExpired && licenseDateLookup[package.Id] <= package.FreeWeekendExpiryTimeUtc)
                 {
                     continue;
                 }

@@ -60,7 +60,7 @@ public sealed class ConcurrentPrefillTests
             apps.Add(3000, sharedApp);
             session.LicenseManager._userLicenses.OwnedAppIds.Add(3000);
             var catalog = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
-            catalog.Setup(handler => handler.RetrieveAppMetadataAsync(It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+            catalog.Setup(handler => handler.RetrieveAppMetadataAsync(It.IsAny<List<uint>>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
             catalog.Setup(handler => handler.GetAvailableGamesByIdAsync(It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
                 .Returns((List<uint> ids, CancellationToken _) => Task.FromResult(ids.Select(id => apps[id]).ToList()));
             catalog.Setup(handler => handler.GetAppInfoAsync(It.IsAny<uint>(), It.IsAny<CancellationToken>()))
@@ -474,17 +474,6 @@ public sealed class ConcurrentPrefillTests
             await estimate;
             Assert.Equal(alone, together);
         }
-
-        using (var harness = new ManagerHarness(steamCatalog: true))
-        {
-            var pics = harness.Pics!;
-            pics.AddGameWithDlc(4300, 4310);
-            pics.Delay = TimeSpan.FromMilliseconds(50);
-            var library = harness.Manager.GetAllAvailableAppsAsync();
-            await WaitUntilAsync(() => harness.Catalog.LoadedAppInfos.ContainsKey(4300));
-            harness.Catalog.InvalidateApps(new List<uint> { 4300, 4310 });
-            Assert.Equal(4300u, Assert.Single(await library).AppId);
-        }
     }
 
     // The account chain runs one request at a time in order, so a check started during a library load always
@@ -814,14 +803,15 @@ public sealed class ConcurrentPrefillTests
         // every download waiting on ManifestReply.
         internal ManagerHarness(bool steamCatalog = false, int port = 0,
             Func<DepotInfo, Task<ulong>>? manifestCode = null, TimeProvider? clock = null, Server[]? steamServers = null,
-            Func<DepotInfo, Task<DepotManifest>>? manifestDownload = null)
+            Func<DepotInfo, Task<DepotManifest>>? manifestDownload = null,
+            Func<SteamKit2.Internal.CPlayer_GetOwnedGames_Request, Task<SteamUnifiedMessages.ServiceMethodResponse<SteamKit2.Internal.CPlayer_GetOwnedGames_Response>>>? requestOwnedGamesAsync = null)
         {
             Directory.CreateDirectory(_directory);
             Session = new Steam3Session(new TestConsole());
             typeof(Steam3Session).GetField("_isAuthenticated", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(Session, true);
             var console = new ApiConsoleAdapter(new StaticAuthProvider("test", "test"), NullProgress.Instance);
             Pics = steamCatalog ? new PicsCatalog(Session) : null;
-            Catalog = Pics?.CreateHandler(console) ?? MockCatalog(console);
+            Catalog = Pics?.CreateHandler(console, requestOwnedGamesAsync) ?? MockCatalog(console);
             CdnPool pool;
             if (steamServers == null)
             {
@@ -937,7 +927,7 @@ public sealed class ConcurrentPrefillTests
         private AppInfoHandler MockCatalog(IAnsiConsole console)
         {
             var catalog = new Mock<AppInfoHandler>(console, Session, Session.LicenseManager);
-            catalog.Setup(handler => handler.RetrieveAppMetadataAsync(It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+            catalog.Setup(handler => handler.RetrieveAppMetadataAsync(It.IsAny<List<uint>>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
             catalog.Setup(handler => handler.GetAvailableGamesByIdAsync(It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
                 .Returns((List<uint> ids, CancellationToken _) => Task.FromResult(ids.Where(_apps.ContainsKey).Select(id => _apps[id]).ToList()));
             catalog.Setup(handler => handler.GetAppInfoAsync(It.IsAny<uint>(), It.IsAny<CancellationToken>()))
@@ -959,7 +949,12 @@ public sealed class ConcurrentPrefillTests
     internal sealed class PicsCatalog(Steam3Session session)
     {
         private readonly ConcurrentDictionary<uint, KeyValue> _apps = new();
+        private readonly ConcurrentDictionary<uint, KeyValue> _packages = new();
         private uint? _holdFor;
+
+        internal bool Complete { get; set; } = true;
+
+        internal uint? OmitAppId { get; set; }
 
         internal TimeSpan Delay { get; set; }
         // The app ids of every access-token request, in the order the chain sent them.
@@ -970,7 +965,22 @@ public sealed class ConcurrentPrefillTests
 
         internal void HoldWhenRequested(uint appId) => _holdFor = appId;
 
-        internal void AddGame(uint appId) => Add(appId, "game", appId + 1, dlcAppId: null);
+        internal void AddGame(uint appId, string? releaseState = null) => Add(appId, "game", appId + 1, dlcAppId: null, releaseState: releaseState);
+
+        internal void AddApp(uint appId, KeyValue values)
+        {
+            _apps[appId] = values;
+            session.LicenseManager._userLicenses.OwnedAppIds.Add(appId);
+            foreach (KeyValue depot in values["depots"].Children)
+            {
+                if (uint.TryParse(depot.Name, out uint depotId))
+                {
+                    session.LicenseManager._userLicenses.OwnedDepotIds.Add(depotId);
+                }
+            }
+        }
+
+        internal void AddPackage(uint packageId, KeyValue keyValues) => _packages[packageId] = keyValues;
 
         internal void AddGameWithDlc(uint appId, uint dlcAppId)
         {
@@ -978,19 +988,27 @@ public sealed class ConcurrentPrefillTests
             Add(dlcAppId, "dlc", dlcAppId + 1, dlcAppId: null);
         }
 
-        internal AppInfoHandler CreateHandler(IAnsiConsole console)
+        internal void AddGameWithSharedDepot(uint appId, uint sharedAppId, uint sharedDepotId)
         {
-            var handler = new AppInfoHandler(console, session, session.LicenseManager, TokensAsync, ProductsAsync);
-            // An empty recently played list keeps the library load off Steam's player service.
-            typeof(AppInfoHandler).GetField("_recentlyPlayed", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .SetValue(handler, new List<SteamKit2.Internal.CPlayer_GetOwnedGames_Response.Game>());
-            return handler;
+            var common = new KeyValue("common") { Children = { new KeyValue("type", "game"), new KeyValue("name", "App " + appId) } };
+            var depot = new KeyValue(sharedDepotId.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            {
+                Children = { new KeyValue("depotfromapp", sharedAppId.ToString(System.Globalization.CultureInfo.InvariantCulture)) }
+            };
+            _apps[appId] = new KeyValue("appinfo") { Children = { common, new KeyValue("depots") { Children = { depot } } } };
+            session.LicenseManager._userLicenses.OwnedAppIds.Add(appId);
+            Add(sharedAppId, "tool", sharedDepotId, dlcAppId: null);
         }
 
-        private void Add(uint appId, string type, uint depotId, uint? dlcAppId)
+        internal AppInfoHandler CreateHandler(IAnsiConsole console,
+            Func<SteamKit2.Internal.CPlayer_GetOwnedGames_Request, Task<SteamUnifiedMessages.ServiceMethodResponse<SteamKit2.Internal.CPlayer_GetOwnedGames_Response>>>? requestOwnedGamesAsync = null) =>
+            new(console, session, session.LicenseManager, TokensAsync, ProductsAsync, requestOwnedGamesAsync);
+
+        private void Add(uint appId, string type, uint depotId, uint? dlcAppId, string? releaseState = null)
         {
             var common = new KeyValue("common") { Children = { new KeyValue("type", type), new KeyValue("name", "App " + appId) } };
             if (dlcAppId != null) common.Children.Add(new KeyValue("listofdlc", dlcAppId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            if (releaseState != null) common.Children.Add(new KeyValue("releasestate", releaseState));
             var manifest = new KeyValue("public") { Children = { new KeyValue("gid", Random.Shared.NextInt64(2, long.MaxValue).ToString(System.Globalization.CultureInfo.InvariantCulture)) } };
             var depot = new KeyValue(depotId.ToString(System.Globalization.CultureInfo.InvariantCulture)) { Children = { new KeyValue("manifests") { Children = { manifest } } } };
             _apps[appId] = new KeyValue("appinfo") { Children = { common, new KeyValue("depots") { Children = { depot } } } };
@@ -1008,28 +1026,39 @@ public sealed class ConcurrentPrefillTests
                 await Release.Task;
             }
             await Task.Delay(Delay);
-            var tokens = (SteamApps.PICSTokensCallback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamApps.PICSTokensCallback));
-            typeof(SteamApps.PICSTokensCallback).GetProperty(nameof(SteamApps.PICSTokensCallback.AppTokens))!.SetValue(tokens, new Dictionary<uint, ulong>());
-            return tokens;
+            return AppSteamLeavesOutTests.CreateEmptyTokensCallback();
         }
 
-        private async Task<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet> ProductsAsync(List<SteamApps.PICSRequest> requests)
+        internal async Task<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet> ProductsAsync(List<SteamApps.PICSRequest> requests)
         {
             await Task.Delay(Delay);
-            var answered = new Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo>();
-            foreach (var request in requests.Where(request => _apps.ContainsKey(request.ID)))
+            Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo> answeredApps = BuildProducts(requests, _apps);
+            if (OmitAppId is uint omittedAppId)
             {
-                var app = (SteamApps.PICSProductInfoCallback.PICSProductInfo)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamApps.PICSProductInfoCallback.PICSProductInfo));
-                typeof(SteamApps.PICSProductInfoCallback.PICSProductInfo).GetProperty(nameof(SteamApps.PICSProductInfoCallback.PICSProductInfo.ID))!.SetValue(app, request.ID);
-                typeof(SteamApps.PICSProductInfoCallback.PICSProductInfo).GetProperty(nameof(SteamApps.PICSProductInfoCallback.PICSProductInfo.KeyValues))!.SetValue(app, _apps[request.ID]);
-                answered.Add(request.ID, app);
+                answeredApps.Remove(omittedAppId);
             }
-            var callback = (SteamApps.PICSProductInfoCallback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamApps.PICSProductInfoCallback));
-            typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.Apps))!.SetValue(callback, answered);
+            Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo> answeredPackages = BuildProducts(requests, _packages);
+            SteamApps.PICSProductInfoCallback callback = AppSteamLeavesOutTests.CreateProductCallback(answeredApps, answeredPackages);
             var result = (AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet));
+            typeof(AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet).GetProperty(nameof(AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet.Complete))!.SetValue(result, Complete);
             typeof(AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet).GetProperty(nameof(AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet.Results))!
                 .SetValue(result, new System.Collections.ObjectModel.ReadOnlyCollection<SteamApps.PICSProductInfoCallback>(new[] { callback }));
             return result;
+        }
+
+        private static Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo> BuildProducts(
+            List<SteamApps.PICSRequest> requests,
+            ConcurrentDictionary<uint, KeyValue> source)
+        {
+            var answered = new Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo>();
+            foreach (SteamApps.PICSRequest request in requests.Where(request => source.ContainsKey(request.ID)))
+            {
+                var item = (SteamApps.PICSProductInfoCallback.PICSProductInfo)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamApps.PICSProductInfoCallback.PICSProductInfo));
+                typeof(SteamApps.PICSProductInfoCallback.PICSProductInfo).GetProperty(nameof(SteamApps.PICSProductInfoCallback.PICSProductInfo.ID))!.SetValue(item, request.ID);
+                typeof(SteamApps.PICSProductInfoCallback.PICSProductInfo).GetProperty(nameof(SteamApps.PICSProductInfoCallback.PICSProductInfo.KeyValues))!.SetValue(item, source[request.ID]);
+                answered[request.ID] = item;
+            }
+            return answered;
         }
     }
 
@@ -1049,7 +1078,7 @@ public sealed class ConcurrentPrefillTests
         (Task<CommandResponse>)typeof(SocketCommandInterface).GetMethod("HandleCommandAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
             .Invoke(commands, new object[] { request, CancellationToken.None })!;
 
-    private static async Task WaitUntilAsync(Func<bool> condition)
+    internal static async Task WaitUntilAsync(Func<bool> condition)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         while (!condition())

@@ -20,13 +20,13 @@ namespace SteamPrefill.Extensions
             }
         }
 
-        public static async Task<string> ReadPasswordAsync(this IAnsiConsole console, string promptText = null)
+        public static async Task<string> ReadPasswordAsync(this IAnsiConsole console)
         {
             // Wrapping the prompt in a task so that we can add a timeout if the user doesn't enter a password
             Task<string> promptTask = Task.Run(() =>
             {
-                var defaultPrompt = $"Please enter your {Cyan("Steam password")}. {LightYellow("(Password won't be saved)")} : ";
-                var password = console.Prompt(new TextPrompt<string>(promptText ?? defaultPrompt)
+                string defaultPrompt = $"Please enter your {Cyan("Steam password")}. {LightYellow("(Password won't be saved)")} : ";
+                string password = console.Prompt(new TextPrompt<string>(defaultPrompt)
                                       .PromptStyle("white")
                                       .Secret());
 

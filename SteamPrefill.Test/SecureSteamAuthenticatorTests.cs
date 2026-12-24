@@ -126,9 +126,6 @@ namespace SteamPrefill.Test
 
             public Task<string> GetNewPasswordAsync(string message, CancellationToken cancellationToken = default)
                 => Task.FromResult("password");
-
-            public Task<string?> GetCachedPasswordAsync(CancellationToken cancellationToken = default)
-                => Task.FromResult<string?>(null);
         }
     }
 }

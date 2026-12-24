@@ -10,7 +10,7 @@
         public uint? MasterSubscriptionAppId;
 
         public readonly bool IsFreeWeekend;
-        private DateTime? FreeWeekendExpiryTimeUtc;
+        internal DateTime? FreeWeekendExpiryTimeUtc;
         public bool FreeWeekendHasExpired => DateTime.UtcNow > FreeWeekendExpiryTimeUtc;
 
         public Package(KeyValue rootKeyValue)

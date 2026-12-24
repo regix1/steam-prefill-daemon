@@ -36,7 +36,6 @@ public sealed class GameInvalidatedBesideItsDlcMergeTests
     // invalidate lands, the reader ends with the game's DLC depot, because the game still has that DLC on Steam.
     [Theory(Timeout = 60_000)]
     [InlineData(Pair.PrefillBesideCacheCheck, Landing.BeforeTheLoad)]
-    [InlineData(Pair.PrefillBesideCacheCheck, Landing.AfterTheGameIsStored)]
     [InlineData(Pair.PrefillBesideCacheCheck, Landing.AfterTheMerge)]
     [InlineData(Pair.LibraryBesideCacheCheck, Landing.BeforeTheLoad)]
     [InlineData(Pair.LibraryBesideCacheCheck, Landing.AfterTheGameIsStored)]

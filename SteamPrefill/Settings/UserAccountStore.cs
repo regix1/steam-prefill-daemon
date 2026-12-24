@@ -45,14 +45,14 @@ namespace SteamPrefill.Settings
         }
 
         /// <summary>
-        /// Gets the current user's username, if they have already entered it before.
-        /// If they have not yet entered it, they will be prompted to do so.
+        /// Gets the saved username while its login can still be used.  Otherwise asks for one, because the person may
+        /// sign in with a different account.
         ///
         /// Will timeout after 30 seconds of no user activity.
         /// </summary>
         public async Task<string> GetUsernameAsync(IAnsiConsole ansiConsole)
         {
-            if (!string.IsNullOrEmpty(CurrentUsername))
+            if (!string.IsNullOrEmpty(CurrentUsername) && AccessTokenIsValid())
             {
                 return CurrentUsername;
             }
@@ -71,20 +71,16 @@ namespace SteamPrefill.Settings
         /// <summary>
         /// Gets password using auth provider if available, otherwise uses console prompt
         /// </summary>
-        public async Task<string?> GetPasswordAsync(IAnsiConsole ansiConsole, string? promptText = null)
+        public async Task<string> GetPasswordAsync(IAnsiConsole ansiConsole)
         {
             // Use auth provider if available (API/daemon mode)
             if (AuthProvider != null)
             {
-                if (AccessTokenIsValid())
-                {
-                    return await AuthProvider.GetCachedPasswordAsync();
-                }
                 return await AuthProvider.GetPasswordAsync();
             }
 
             // Fall back to console prompt
-            return await ansiConsole.ReadPasswordAsync(promptText);
+            return await ansiConsole.ReadPasswordAsync();
         }
 
         public bool AccessTokenIsValid()
@@ -161,13 +157,18 @@ namespace SteamPrefill.Settings
         [SuppressMessage("Security", "CA5394", Justification = "Session identifiers need uniqueness, not secrecy.")]
         private static UserAccountStore ReadAccount(Action<Action>? commitCredentials)
         {
-            if (!File.Exists(AppConfig.AccountSettingsStorePath))
+            // Read file content to determine if it's encrypted or legacy plaintext protobuf
+            string fileContent;
+            try
             {
+                fileContent = File.ReadAllText(AppConfig.AccountSettingsStorePath);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // Only a missing file means that no login is saved. Any other error is thrown, because an
+                // empty account would be saved over the login that could not be read.
                 return new UserAccountStore { CommitCredentials = commitCredentials };
             }
-
-            // Read file content to determine if it's encrypted or legacy plaintext protobuf
-            var fileContent = File.ReadAllText(AppConfig.AccountSettingsStorePath);
 
             UserAccountStore userAccountStore;
             bool needsMigration = false;
@@ -180,10 +181,10 @@ namespace SteamPrefill.Settings
                 {
                     decryptedBase64 = TokenStorageEncryption.Decrypt(fileContent);
                 }
-                catch (CryptographicException)
+                catch (Exception unreadable) when (unreadable is CryptographicException or FormatException)
                 {
                     // Store was encrypted under a key this container cannot reproduce
-                    // (pre-key-file build, or lost key file). Discard and start fresh -
+                    // (pre-key-file build, or lost key file), or its text was cut off. Discard and start fresh -
                     // the user must log in again once; afterwards the key travels with the volume.
                     AnsiConsole.MarkupLine("Stored credentials could not be decrypted, discarded stale token store, please log in again");
                     try
@@ -193,7 +194,7 @@ namespace SteamPrefill.Settings
                     catch (Exception ex)
                     {
                         // Deletion is best-effort; a fresh Save() overwrites it anyway.
-                        AnsiConsole.MarkupLine($"Warning - failed to delete stale token store : {ex.Message}");
+                        AnsiConsole.MarkupLine($"Warning - failed to delete stale token store : {ex.Message.EscapeMarkup()}");
                     }
                     return new UserAccountStore { CommitCredentials = commitCredentials };
                 }
@@ -206,7 +207,16 @@ namespace SteamPrefill.Settings
                 // Legacy unencrypted protobuf binary — deserialize directly
                 var fileBytes = File.ReadAllBytes(AppConfig.AccountSettingsStorePath);
                 using var memStream = new MemoryStream(fileBytes);
-                userAccountStore = ProtoBuf.Serializer.Deserialize<UserAccountStore>(memStream);
+                try
+                {
+                    userAccountStore = ProtoBuf.Serializer.Deserialize<UserAccountStore>(memStream);
+                }
+                catch (Exception unreadable) when (unreadable is ProtoException or EndOfStreamException)
+                {
+                    // A stopped write left the file damaged, so it holds no login. The next save replaces it.
+                    AnsiConsole.MarkupLine("Stored credentials could not be read, please log in again");
+                    return new UserAccountStore { CommitCredentials = commitCredentials };
+                }
                 needsMigration = true;
             }
 
@@ -247,8 +257,7 @@ namespace SteamPrefill.Settings
             var base64 = System.Convert.ToBase64String(memStream.ToArray());
             var encrypted = TokenStorageEncryption.Encrypt(base64);
 
-            File.WriteAllText(AppConfig.AccountSettingsStorePath, encrypted);
-            TokenStorageEncryption.SetRestrictivePermissions(AppConfig.AccountSettingsStorePath);
+            OwnerOnlyFile.Replace(AppConfig.AccountSettingsStorePath, encrypted);
         }
 
         #endregion

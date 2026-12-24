@@ -37,7 +37,9 @@ namespace SteamPrefill.Handlers.Steam
         {
             _ansiConsole = ansiConsole;
             _requestServersAsync = async () =>
-                (await steamSession.RequestAsync(() => steamSession.SteamContent.GetServersForSteamPipe(), steamSession.AuthLostToken)).ToArray();
+                (await ManifestHandler.UntilSignInLostAsync(
+                    steamSession.SendTimedAsync(() => steamSession.SteamContent.GetServersForSteamPipe(), TimeSpan.FromSeconds(15), steamSession.AuthLostToken),
+                    steamSession)).ToArray();
             _requestCdnAuthTokenAsync = async (app, depot, host) =>
             {
                 var auth = await steamSession.RequestAsync(
@@ -250,10 +252,9 @@ namespace SteamPrefill.Handlers.Steam
             }
             try
             {
-                // GetServersForSteamPipe() sometimes hangs and never times out.  Wrapping the call in another task, so that we can timeout the entire method.
-                var returnedServers = await requestTask.WaitAsync(
-                    TimeSpan.FromSeconds(15),
-                    cancellationToken);
+                // GetServersForSteamPipe() is limited inside SendTimedAsync from when the account chain sends it, so
+                // time spent queued behind other account requests does not count against its limit.
+                Server[] returnedServers = await requestTask.WaitAsync(cancellationToken);
 
                 // Filtering out non-cacheable CDNs.  HTTPS servers are included, as they appear to be able to be manually overridden to HTTP.
                 // SteamCache type servers are Valve run.  CDN type servers appear to be ISP run.
@@ -285,10 +286,11 @@ namespace SteamPrefill.Handlers.Steam
                 ObserveFault(requestTask);
                 throw;
             }
-            catch (TimeoutException)
+            // SteamKit ends a request Steam never answers as a canceled task after 10 s, before the 15 s limit.
+            catch (Exception e) when (e is TimeoutException or OperationCanceledException or AsyncJobFailedException)
             {
                 ObserveFault(requestTask);
-                // Swallowing timeout exceptions, so that we can retry and see if the next attempt succeeds
+                // Swallowed, so that we can retry and see if the next attempt succeeds
             }
         }
 

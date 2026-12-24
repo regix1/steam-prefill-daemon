@@ -11,11 +11,12 @@
         private readonly CdnPool _cdnPool;
 
         private readonly Func<IPrefillProgress, DownloadHandler> _download;
-        // One catalog preparation at a time: recent games, a run's preparation, an estimate, unowned apps.  The
-        // library load and the cache check do not take it, so they answer while an estimate downloads manifests.
+        // One catalog preparation at a time: recent games, a run's preparation, an estimate.  The library
+        // load and the cache check do not take it, so they answer while an estimate downloads manifests.
         // Lock order: take _preparation before _appInfoHandler.AppDetailsLock, and never wait on _preparation while
         // holding AppDetailsLock.  AppDetailsLock guards every AppInfo.Depots list and the two counts below; no hold of
         // it here awaits a Steam request, a manifest download or a chunk download.
+        [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "A read can still hold it when a log out disposes the manager, and it owns no handle.")]
         private readonly SemaphoreSlim _preparation = new(1, 1);
 
         // The number of BuildChunkDownloadQueueAsync calls running, each of which reads and writes the manifest
@@ -50,8 +51,8 @@
             remove => _steam3.AuthenticationLost -= value;
         }
 
-        public SteamManager(IAnsiConsole ansiConsole, DownloadArguments downloadArgs, ISteamAuthProvider? authProvider = null, IPrefillProgress? progress = null, Action<Action>? commitCredentials = null, TimeProvider? clock = null)
-            : this(ansiConsole, downloadArgs, new Steam3Session(ansiConsole, authProvider, commitCredentials), progress, clock: clock)
+        public SteamManager(IAnsiConsole ansiConsole, DownloadArguments downloadArgs, ISteamAuthProvider? authProvider = null, IPrefillProgress? progress = null, Action<Action>? commitCredentials = null, TimeProvider? clock = null, AutoLoginCredentials? sentLogin = null)
+            : this(ansiConsole, downloadArgs, new Steam3Session(ansiConsole, authProvider, commitCredentials, sentLogin: sentLogin), progress, clock: clock)
         {
         }
 
@@ -122,7 +123,6 @@
         public void Dispose()
         {
             _steam3.Dispose();
-            _preparation.Dispose();
         }
 
         #endregion
@@ -194,23 +194,11 @@
                                        .Select(e => e.AppId);
                     appIdsToDownload.AddRange(popularGames);
                 }
+                var recentApps = new List<uint>();
                 if (prefillRecentlyPurchasedGames)
                 {
-                    var recentApps = _steam3.LicenseManager.GetRecentlyPurchasedAppIds(30);
+                    recentApps = _steam3.LicenseManager.GetRecentlyPurchasedAppIds(30);
                     appIdsToDownload.AddRange(recentApps);
-
-                    // Verbose logging for recently purchased games
-                    await _appInfoHandler.RetrieveAppMetadataAsync(
-                        recentApps,
-                        cancellationToken: cancellationToken);
-                    _ansiConsole.LogMarkupVerbose("[bold yellow]Recently purchased games (last 2 weeks):[/]");
-                    foreach (var appId in recentApps)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var purchaseDate = _steam3.LicenseManager.GetPurchaseDateForApp(appId);
-                        var appInfo = await _appInfoHandler.GetAppInfoAsync(appId, cancellationToken);
-                        _ansiConsole.LogMarkupVerbose($"  {Green(appInfo.Name).PadRight(35)} - Purchased: {LightYellow(purchaseDate.ToLocalTime().ToString("yyyy-MM-dd"))}");
-                    }
                 }
 
                 // AppIds can potentially be added twice when building out the full list of ids
@@ -220,9 +208,7 @@
 
                 // Report progress for metadata retrieval (can be slow for large libraries)
                 _progress.OnLog(LogLevel.Info, $"Loading metadata for {distinctAppIds.Count} apps...");
-                await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
-                Interlocked.Increment(ref _detailLoads);
-                _appInfoHandler.AppDetailsLock.Release();
+                await StartFreshLoadAsync(distinctAppIds, cancellationToken);
                 try
                 {
                     await _appInfoHandler.RetrieveAppMetadataAsync(
@@ -238,6 +224,16 @@
                         cancellationToken);
                 }
                 finally { Interlocked.Decrement(ref _detailLoads); }
+                if (prefillRecentlyPurchasedGames)
+                {
+                    // Verbose logging for recently purchased games
+                    _ansiConsole.LogMarkupVerbose("[bold yellow]Recently purchased games (last 2 weeks):[/]");
+                    foreach (AppInfo app in availableGames.Where(e => recentApps.Contains(e.AppId)))
+                    {
+                        DateTime purchaseDate = _steam3.LicenseManager.GetPurchaseDateForApp(app.AppId);
+                        _ansiConsole.LogMarkupVerbose($"  {Green(app.Name.EscapeMarkup()).PadRight(35)} - Purchased: {LightYellow(purchaseDate.ToLocalTime().ToString("yyyy-MM-dd"))}");
+                    }
+                }
                 if (run != null) availableGames = distinctAppIds.Join(availableGames, id => id, app => app.AppId, (_, app) => app).ToList();
                 _progress.OnLog(LogLevel.Info, $"Starting prefill of {availableGames.Count} games");
             }
@@ -253,7 +249,7 @@
                 (app, e) =>
                 {
                     // Need to catch any exceptions that might happen during a single download, so that the other apps won't be affected
-                    _ansiConsole.LogMarkupLine(Red($"Unexpected download error : {e.Message}  Skipping app..."));
+                    _ansiConsole.LogMarkupLine(Red($"Unexpected download error : {e.Message.EscapeMarkup()}  Skipping app..."));
                     _ansiConsole.MarkupLine("");
                     FileLogger.LogException(e);
 
@@ -264,13 +260,13 @@
                     // does not say which app or why.
                     _progress.OnLog(
                         LogLevel.Error,
-                        $"Prefill failed for {app}: {e.GetType().Name} - {e.Message}");
+                        $"Prefill failed for {app.Name}: {e.GetType().Name} - {e.Message}");
 
                     _prefillSummaryResult.FailedApps++;
                     _progress.OnAppCompleted(new AppDownloadInfo { AppId = app.AppId, Name = app.Name }, AppDownloadResult.Failed);
                 },
                 cancellationToken);
-            await PrintUnownedAppsAsync(distinctAppIds, cancellationToken);
+            PrintUnownedApps(distinctAppIds);
 
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -699,7 +695,7 @@
                         try { depots = app.Depots.ToList(); }
                         finally { _appInfoHandler.AppDetailsLock.Release(); }
 
-                        _ansiConsole.LogMarkupVerbose($"Processing {Cyan(app.Name)}: {depots.Count} depots");
+                        _ansiConsole.LogMarkupVerbose($"Processing {Cyan(app.Name.EscapeMarkup())}: {depots.Count} depots");
                         var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
                             statusArguments,
                             depots,
@@ -818,8 +814,8 @@
                     catch (Exception ex)
                     {
                         // Log the error so we can debug size calculation failures
-                        _ansiConsole.LogMarkupError($"Failed to get size for {app.Name} ({app.AppId}): {ex.Message}");
-                        FileLogger.LogException($"Failed to get app status for {app.Name}", ex);
+                        _ansiConsole.LogMarkupError($"Failed to get size for {app.Name.EscapeMarkup()} ({app.AppId}): {ex.Message.EscapeMarkup()}");
+                        FileLogger.LogException($"Failed to get app status for {app.Name.EscapeMarkup()}", ex);
 
                         // If we can't get info for an app, add it with zero size
                         appStatuses.Add(new AppStatus
@@ -1000,8 +996,8 @@
 
                 void InspectionFailed(uint app, AppInfo game, Exception ex)
                 {
-                    _ansiConsole.LogMarkupError($"Failed to check cache status for {game.Name} ({game.AppId})");
-                    FileLogger.LogException($"Failed to check cache status for {game.Name}", ex);
+                    _ansiConsole.LogMarkupError($"Failed to check cache status for {game.Name.EscapeMarkup()} ({game.AppId})");
+                    FileLogger.LogException($"Failed to check cache status for {game.Name.EscapeMarkup()}", ex);
                     // An unexpected failure answers InspectionFailed, also over the outcome stored before the sizing.
                     if (versionTwo)
                         statuses[app] = Unknown(app, game.Name, CacheReason.InspectionFailed);
@@ -1192,7 +1188,7 @@
                             // letting the total quietly come up short
                             if (skippedDepots.Any())
                             {
-                                _ansiConsole.LogMarkupError($"Could not size {skippedDepots.Count} depots for {game.Name} ({game.AppId}), the download size is incomplete");
+                                _ansiConsole.LogMarkupError($"Could not size {skippedDepots.Count} depots for {game.Name.EscapeMarkup()} ({game.AppId}), the download size is incomplete");
                             }
                         }
                         // Steam leaving one request of the sizing unanswered leaves this update unsized, and version 2
@@ -1200,8 +1196,8 @@
                         // A lost sign-in is not caught here and still ends the check.
                         catch (SteamConnectionException ex) when (versionTwo && ex.Failure == SteamFailure.GameDetailsUnavailable)
                         {
-                            _ansiConsole.LogMarkupError($"Could not size the update for {game.Name} ({game.AppId}), Steam did not answer");
-                            FileLogger.LogException($"Could not size the update for {game.Name}", ex);
+                            _ansiConsole.LogMarkupError($"Could not size the update for {game.Name.EscapeMarkup()} ({game.AppId}), Steam did not answer");
+                            FileLogger.LogException($"Could not size the update for {game.Name.EscapeMarkup()}", ex);
                         }
 
                         loopToken.ThrowIfCancellationRequested();
@@ -1237,15 +1233,17 @@
         {
             var ownedGameIds = _steam3.LicenseManager.AllOwnedAppIds;
 
-            await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
-            Interlocked.Increment(ref _detailLoads);
-            _appInfoHandler.AppDetailsLock.Release();
+            // An app Steam listed as unavailable can be released while the account stays signed in, so it is asked for again.
+            List<uint> hiddenAppIds = _appInfoHandler.LoadedAppInfos.Values
+                .Where(e => e.ReleaseState == ReleaseState.Unavailable || e.ReleaseState == ReleaseState.Disabled)
+                .Select(e => e.AppId)
+                .ToList();
+            await StartFreshLoadAsync(hiddenAppIds, cancellationToken);
             try
             {
-                // Loading app metadata from steam, skipping related DLC apps
+                // Loading app metadata from steam, including related DLC apps
                 await _appInfoHandler.RetrieveAppMetadataAsync(
                     ownedGameIds,
-                    getRecentlyPlayedMetadata: true,
                     cancellationToken);
                 var availableGames = await _appInfoHandler.GetAvailableGamesByIdAsync(
                     ownedGameIds,
@@ -1295,39 +1293,34 @@
             finally { _appInfoHandler.AppDetailsLock.Release(); }
         }
 
-        private async Task PrintUnownedAppsAsync(
-            List<uint> distinctAppIds,
-            CancellationToken cancellationToken)
+        private void PrintUnownedApps(List<uint> distinctAppIds)
         {
-            await _preparation.WaitAsync(cancellationToken);
-            try
+            // Write out any apps that can't be downloaded as a warning message, so users can know that they were skipped.
+            // The run asked Steam for every selected app at its start, so an app missing here is one Steam does not know.
+            List<AppInfo> unownedApps = distinctAppIds.Where(e => !_steam3.LicenseManager.AccountHasAppAccess(e))
+                                                      .Select(e => _appInfoHandler.LoadedAppInfos.GetValueOrDefault(e))
+                                                      .Where(e => e != null)
+                                                      .ToList();
+            _prefillSummaryResult.UnownedAppsSkipped = unownedApps.Count;
+
+            if (unownedApps.Empty())
             {
-                // Write out any apps that can't be downloaded as a warning message, so users can know that they were skipped
-                AppInfo[] unownedApps = await Task.WhenAll(distinctAppIds.Where(e => !_steam3.LicenseManager.AccountHasAppAccess(e))
-                                                                         .Select(e => _appInfoHandler.GetAppInfoAsync(e, cancellationToken)));
-                _prefillSummaryResult.UnownedAppsSkipped = unownedApps.Length;
-
-
-                if (unownedApps.Empty())
-                {
-                    return;
-                }
-
-                var table = new Table { Border = TableBorder.MinimalHeavyHead };
-                // Header
-                table.AddColumn(new TableColumn(White("App")));
-
-                // Rows
-                foreach (var app in unownedApps.OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
-                {
-                    table.AddRow($"[link=https://store.steampowered.com/app/{app.AppId}]🔗[/] {White(app.Name)}");
-                }
-
-                _ansiConsole.MarkupLine("");
-                _ansiConsole.MarkupLine(LightYellow($" Warning!  Found {Magenta(unownedApps.Length)} unowned apps!  They will be excluded from this prefill run..."));
-                _ansiConsole.Write(table);
+                return;
             }
-            finally { _preparation.Release(); }
+
+            var table = new Table { Border = TableBorder.MinimalHeavyHead };
+            // Header
+            table.AddColumn(new TableColumn(White("App")));
+
+            // Rows
+            foreach (var app in unownedApps.OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                table.AddRow($"[link=https://store.steampowered.com/app/{app.AppId}]🔗[/] {White(app.Name.EscapeMarkup())}");
+            }
+
+            _ansiConsole.MarkupLine("");
+            _ansiConsole.MarkupLine(LightYellow($" Warning!  Found {Magenta(unownedApps.Count)} unowned apps!  They will be excluded from this prefill run..."));
+            _ansiConsole.Write(table);
         }
 
     }

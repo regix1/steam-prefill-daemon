@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using LancachePrefill.Common;
 using SteamPrefill.Api;
 using Xunit;
 
@@ -16,7 +17,7 @@ namespace SteamPrefill.Test
     [Collection("SteamAccountFile")]
     public sealed class PhoneApprovalCodeTests
     {
-        private static readonly Regex ChallengeSent = new(@"^Sending credential challenge via socket: (\S+) \(id: (\S+)\)$");
+        internal static readonly Regex ChallengeSent = new(@"^Sending credential challenge via socket: (\S+) \(id: (\S+)\)$");
 
         [Fact]
         public async Task ACodeTypedDuringThePhoneWaitIsHandedToTheSignIn()
@@ -129,9 +130,47 @@ namespace SteamPrefill.Test
                 $"after {order}, the later code request did not take the code the browser sent ({code}): {received?.GetType().Name}");
         }
 
+        [Fact]
+        public async Task ACodeSteamDoesNotAnswerIsAskedForAgain()
+        {
+            var progress = new CallbackProgress();
+            await using var server = new SocketServer(Path.Combine(Path.GetTempPath(), $"steam-phone-code-{Guid.NewGuid():N}.sock"));
+            using var auth = new SocketAuthProvider(server, progress);
+            var challenges = new Queue<(string Type, string Id)>();
+            bool unansweredLogged = false;
+            progress.LogReceived += (_, message) =>
+            {
+                if (message.StartsWith("Steam did not answer the code", StringComparison.Ordinal)) Volatile.Write(ref unansweredLogged, true);
+                Match sent = ChallengeSent.Match(message);
+                if (!sent.Success) return;
+                lock (challenges) challenges.Enqueue((sent.Groups[1].Value, sent.Groups[2].Value));
+            };
+            var accepted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int sends = 0;
+            using IDisposable registration = auth.OnPhoneApprovalCode(code =>
+            {
+                if (Interlocked.Increment(ref sends) == 1) return Task.FromCanceled(new CancellationToken(canceled: true));
+                accepted.TrySetResult(code);
+                return Task.CompletedTask;
+            });
+            Task phoneWait = auth.GetDeviceConfirmationAsync();
+            string? phone = await NextChallengeAsync(challenges, "device-confirmation");
+            Assert.True(auth.ReceiveCredential(EncryptForCurrentChallenge(phone!, "confirm")));
+            await phoneWait.WaitAsync(TimeSpan.FromSeconds(10));
+            string? first = await NextChallengeAsync(challenges, "2fa");
+            Assert.True(auth.ReceiveCredential(EncryptForCurrentChallenge(first!, "ABCDE")));
+
+            string? second = await NextChallengeAsync(challenges, "2fa");
+            Assert.True(second is not null, "Steam did not answer the first code, and the daemon never asked for another one");
+            Assert.True(auth.ReceiveCredential(EncryptForCurrentChallenge(second!, "FGHIJ")));
+
+            Assert.Equal("FGHIJ", await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.True(Volatile.Read(ref unansweredLogged), "the unanswered code left no line in the log");
+        }
+
         /// <summary>The id of the next challenge of <paramref name="type"/> the daemon sends within ten seconds, passing over
         /// challenges of other types, or null when none is sent.</summary>
-        private static async Task<string?> NextChallengeAsync(Queue<(string Type, string Id)> challenges, string type)
+        internal static async Task<string?> NextChallengeAsync(Queue<(string Type, string Id)> challenges, string type)
         {
             var deadline = DateTime.UtcNow.AddSeconds(10);
             while (DateTime.UtcNow < deadline)
@@ -152,7 +191,7 @@ namespace SteamPrefill.Test
 
         /// <summary>Encrypts a credential the way the manager does for the daemon's current challenge: ECDH P-256 with the
         /// challenge's server key, HKDF-SHA256 salted with the challenge id, then AES-GCM.</summary>
-        private static EncryptedCredentialResponse EncryptForCurrentChallenge(string challengeId, string credential)
+        internal static EncryptedCredentialResponse EncryptForCurrentChallenge(string challengeId, string credential)
         {
             var current = typeof(SecureCredentialExchange)
                 .GetField("_currentChallenge", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;

@@ -16,6 +16,7 @@ public sealed class SteamPrefillApi : IDisposable
     private readonly Action<Action>? _commitCredentials;
     private readonly TimeProvider _clock;
     private readonly int _maxConcurrentRequests;
+    private readonly AutoLoginCredentials? _sentLogin;
     public event Action<EResult?>? AuthenticationLost;
 
     private SteamManager? _steamManager;
@@ -32,18 +33,21 @@ public sealed class SteamPrefillApi : IDisposable
     /// <param name="authProvider">Provider for Steam authentication credentials</param>
     /// <param name="progress">Optional progress reporter for status updates</param>
     /// <param name="maxConcurrentRequests">The daemon's request limit, used wherever a caller picks none</param>
+    /// <param name="sentLogin">The login LANCache Manager sent for this sign-in, or null to use the saved one</param>
     public SteamPrefillApi(
         ISteamAuthProvider authProvider,
         IPrefillProgress? progress = null,
         Action<Action>? commitCredentials = null,
         TimeProvider? clock = null,
-        int maxConcurrentRequests = 128)
+        int maxConcurrentRequests = 128,
+        AutoLoginCredentials? sentLogin = null)
     {
         _authProvider = authProvider ?? throw new ArgumentNullException(nameof(authProvider));
         _progress = progress ?? NullProgress.Instance;
         _commitCredentials = commitCredentials;
         _clock = clock ?? TimeProvider.System;
         _maxConcurrentRequests = maxConcurrentRequests;
+        _sentLogin = sentLogin;
     }
 
     /// <summary>
@@ -88,7 +92,7 @@ public sealed class SteamPrefillApi : IDisposable
                 OperatingSystems = new List<OperatingSystem> { OperatingSystem.Windows, OperatingSystem.Linux, OperatingSystem.MacOS }
             };
 
-            var manager = new SteamManager(consoleAdapter, downloadArgs, _authProvider, _progress, _commitCredentials, _clock);
+            var manager = new SteamManager(consoleAdapter, downloadArgs, _authProvider, _progress, _commitCredentials, _clock, _sentLogin);
             lock (_sync)
             {
                 if (_isDisposed)
@@ -138,7 +142,6 @@ public sealed class SteamPrefillApi : IDisposable
             {
                 AppId = a.AppId,
                 Name = a.Name,
-                MinutesPlayedLast2Weeks = a.MinutesPlayed2Weeks ?? 0,
                 ReleaseDate = a.ReleaseDate.HasValue ? DateOnly.FromDateTime(a.ReleaseDate.Value) : null
             }).ToList();
 
@@ -555,6 +558,6 @@ public sealed class SteamPrefillApi : IDisposable
     private void ThrowIfDisposed()
     {
         if (_isDisposed)
-            throw new ObjectDisposedException(nameof(SteamPrefillApi));
+            throw new SteamConnectionException(SteamFailure.AuthLost);
     }
 }

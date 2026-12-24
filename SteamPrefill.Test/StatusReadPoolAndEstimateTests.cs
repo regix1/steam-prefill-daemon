@@ -652,7 +652,7 @@ public sealed class StatusReadPoolAndEstimateTests
             var appDetailsCall = 0;
             Moq.Mock.Get(harness.Catalog)
                 .Setup(catalog => catalog.RetrieveAppMetadataAsync(
-                    Moq.It.IsAny<List<uint>>(), Moq.It.IsAny<bool>(), Moq.It.IsAny<CancellationToken>()))
+                    Moq.It.IsAny<List<uint>>(), Moq.It.IsAny<CancellationToken>()))
                 .Returns(async () =>
                 {
                     if (Interlocked.Increment(ref appDetailsCall) == 1)

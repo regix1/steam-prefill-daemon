@@ -22,11 +22,11 @@ namespace SteamPrefill.Handlers
             _ansiConsole = ansiConsole;
             _cdnPool = cdnPool;
             _requestManifestCodeAsync = depot => UntilSignInLostAsync(
-                steam3Session.RequestAsync(() => steam3Session.SteamContent.GetManifestRequestCode(
+                steam3Session.SendTimedAsync(() => steam3Session.SteamContent.GetManifestRequestCode(
                     depot.DepotId,
                     depot.ManifestRequestAppId,
                     depot.ManifestId.Value,
-                    "public"), steam3Session.AuthLostToken), steam3Session);
+                    "public"), TimeSpan.FromSeconds(15), steam3Session.AuthLostToken), steam3Session);
             // Called directly rather than through the one-at-a-time Steam request chain: it is an HTTP request to a CDN
             // edge, not an account request, and on the chain it held up every account request behind it and, past the
             // chain's timeout, made the session refuse requests until the next sign-in.  SteamKit's client bounds it
@@ -45,7 +45,7 @@ namespace SteamPrefill.Handlers
 
         // A status check reads manifests on its own command's token, which a lost sign-in does not cancel, so the wait
         // ends here as a lost sign-in rather than as a cancel the callers take for a slow edge or a timed out request.
-        private static async Task<T> UntilSignInLostAsync<T>(Task<T> request, Steam3Session steam3Session)
+        internal static async Task<T> UntilSignInLostAsync<T>(Task<T> request, Steam3Session steam3Session)
         {
             try
             {
@@ -128,7 +128,7 @@ namespace SteamPrefill.Handlers
                         {
                             if (e is TaskCanceledException || e is TimeoutException)
                             {
-                                _ansiConsole.LogMarkupError($"Manifest request timed out for depot {Cyan(depot.Name)} - {LightYellow(depot.DepotId)}.  Retrying...");
+                                _ansiConsole.LogMarkupError($"Manifest request timed out for depot {Cyan(depot.Name.EscapeMarkup())} - {LightYellow(depot.DepotId)}.  Retrying...");
                             }
                             else if (e is SteamKitWebRequestException && e.Message.Contains("508"))
                             {
@@ -313,7 +313,15 @@ namespace SteamPrefill.Handlers
                 return protoManifest;
             }
 
-            protoManifest.SaveToFile(depot.ManifestFileName);
+            try
+            {
+                protoManifest.SaveToFile(depot.ManifestFileName);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The manifest is in memory, so a cache file that cannot be written must not cost the depot.
+                FileLogger.LogException($"Could not save the manifest of depot {depot.DepotId}", ex);
+            }
             return protoManifest;
         }
 
@@ -346,18 +354,17 @@ namespace SteamPrefill.Handlers
             DepotInfo depot,
             CancellationToken cancellationToken)
         {
-            // Adding an additional timeout to this SteamKit method.  I have a feeling that this is not properly timing out
-            // for some users.  This is a small control call that returns a single number, so it gets the same 15 seconds
-            // the server list request gets.  It is an account request, so a timeout means the Steam session stopped
-            // answering: it ends the run as a Steam failure rather than costing one of the caller's three attempts.
-            // SteamKit ends a job Steam never answers after 10 s as a canceled task, before this bound, so that cancel
-            // ends the run the same way; the bound covers a job that never ends.
+            // This is a small control call that returns a single number, so the account chain limits it to 15 seconds
+            // from when it is sent (not while queued behind another request).  A timeout means the Steam session
+            // stopped answering: it ends the run as a Steam failure rather than costing one of the caller's three
+            // attempts.  SteamKit ends a job Steam never answers after 10 s as a canceled task, before that bound, so
+            // a non-caller cancellation ends the run the same way.
             var request = _requestManifestCodeAsync(depot);
             SteamPrefill.Api.PrefillRun.Current.Value?.Track(request);
             ulong manifestRequestCode;
-            try { manifestRequestCode = await request.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken); }
-            catch (Exception exception) when ((exception is TimeoutException && !request.IsCompleted)
-                                              || (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested))
+            try { manifestRequestCode = await request.WaitAsync(cancellationToken); }
+            catch (Exception exception) when (exception is TimeoutException
+                                              || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
             {
                 throw new SteamConnectionException(SteamFailure.GameDetailsUnavailable, exception) { Stage = "manifest-code" };
             }

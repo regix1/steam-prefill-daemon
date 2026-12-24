@@ -8,6 +8,7 @@ namespace SteamPrefill.Handlers.Steam
     public sealed class Steam3Session : IDisposable
     {
         private const int MaxLoginRetries = 5;
+        private const int MaxLicenseListTries = 3;
 
         /// <summary>
         /// CellId represents the region that the user is geographically located in, and determines which Connection Managers and CDNs
@@ -39,7 +40,7 @@ namespace SteamPrefill.Handlers.Steam
                 }
                 return 0;
             }
-            set => File.WriteAllText(AppConfig.CachedCellIdPath, value.ToString());
+            set => OwnerOnlyFile.Replace(AppConfig.CachedCellIdPath, value.ToString());
         }
 
         #region Member fields
@@ -56,6 +57,9 @@ namespace SteamPrefill.Handlers.Steam
         private readonly IAnsiConsole _ansiConsole;
 
         private readonly UserAccountStore _userAccountStore;
+        // The login LANCache Manager sent for this session, unless it is the one already saved here. It is saved once
+        // Steam accepted it, so a refusal leaves the container's own saved login alone.
+        private readonly AutoLoginCredentials? _sentLogin;
         public readonly LicenseManager LicenseManager;
         private readonly ISteamAuthProvider? _authProvider;
 
@@ -73,10 +77,12 @@ namespace SteamPrefill.Handlers.Steam
         internal Task RequestsUnavailable => _requestsUnavailable.Task;
         private TaskCompletionSource<bool> _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private TaskCompletionSource<SteamUser.LoggedOnCallback> _loggedOn = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Completed when the connection the current log-on was sent on closes.
+        private TaskCompletionSource _disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _licenses = new(TaskCreationOptions.RunContinuationsAsynchronously);
         // Steam can send several license lists after logon and each one loads in the background, so
         // only the most recent list may be stored; an older load that finishes later would replace the
-        // full library with a partial one.
+        // full library with a partial one.  0 means no list has arrived yet.
         private int _licenseListVersion;
         private readonly CancellationTokenSource _authLost = new();
         private readonly CancellationToken _authLostToken;
@@ -114,7 +120,7 @@ namespace SteamPrefill.Handlers.Steam
             if (!_disposed && (notify || _logonRequested)) _authLost.Cancel();
         }
 
-        public Steam3Session(IAnsiConsole? ansiConsole, ISteamAuthProvider? authProvider = null, Action<Action>? commitCredentials = null, TimeSpan? requestTimeout = null)
+        public Steam3Session(IAnsiConsole? ansiConsole, ISteamAuthProvider? authProvider = null, Action<Action>? commitCredentials = null, TimeSpan? requestTimeout = null, AutoLoginCredentials? sentLogin = null)
         {
             _requestTimeout = requestTimeout ?? TimeSpan.FromSeconds(45);
             _authLostToken = _authLost.Token;
@@ -124,6 +130,20 @@ namespace SteamPrefill.Handlers.Steam
             try
             {
                 _userAccountStore = UserAccountStore.LoadFromFile(commitCredentials);
+                if (sentLogin != null)
+                {
+                    if (sentLogin.Username != _userAccountStore.CurrentUsername || sentLogin.RefreshToken != _userAccountStore.AccessToken)
+                    {
+                        _sentLogin = sentLogin;
+                    }
+                    _userAccountStore.CurrentUsername = sentLogin.Username;
+                    _userAccountStore.AccessToken = sentLogin.RefreshToken;
+                    // Nobody answers a prompt during this sign-in, so a login that ran out is refused before one opens.
+                    if (!_userAccountStore.AccessTokenIsValid())
+                    {
+                        throw new SteamKit2.Authentication.AuthenticationException("The sent Steam login has run out.", EResult.Expired);
+                    }
+                }
             }
             catch
             {
@@ -155,6 +175,7 @@ namespace SteamPrefill.Handlers.Steam
                 _connected.TrySetResult(false);
                 InvalidateAuthentication(null);
                 _loggedOn.TrySetException(new SteamConnectionException(SteamFailure.AuthLost));
+                _disconnected.TrySetResult();
             });
 
             _callbackManager.Subscribe<SteamUser.LoggedOnCallback>(loggedOn =>
@@ -162,10 +183,22 @@ namespace SteamPrefill.Handlers.Steam
                 _loggedOnCallbackResult = loggedOn;
                 lock (_sessionLock)
                 {
+                    // Steam closes the connection after a refused log-on, which is not a lost sign-in.
+                    _logonRequested = loggedOn.Result == EResult.OK;
                     if (!_disposed && !_authLost.IsCancellationRequested)
                         _isAuthenticated = loggedOn.Result == EResult.OK;
                 }
-                CellId = loggedOn.CellID;
+                try
+                {
+                    // A refused or dropped log-on carries no region, and 0 would replace the one saved earlier.
+                    if (loggedOn.Result == EResult.OK) CellId = loggedOn.CellID;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // The region only makes the next sign-in faster. Thrown here it would end the thread that handles
+                    // every answer from Steam.
+                    FileLogger.LogException("Could not save the Steam region", ex);
+                }
                 _loggedOn.TrySetResult(loggedOn);
             });
             _callbackManager.Subscribe<SteamUser.LoggedOffCallback>(loggedOff => InvalidateAuthentication(loggedOff.Result));
@@ -199,7 +232,8 @@ namespace SteamPrefill.Handlers.Steam
         {
             lock (_sessionLock)
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
+                // A read can outlive its session when the account logs out.
+                if (_disposed) throw new SteamConnectionException(SteamFailure.AuthLost);
                 if (_requestsUnavailable.Task.IsCompleted) throw new SteamConnectionException(SteamFailure.GameDetailsUnavailable);
                 var previous = _account;
                 var result = RunRequestAsync(previous, request, cancellationToken);
@@ -207,6 +241,31 @@ namespace SteamPrefill.Handlers.Steam
                 _account = Task.WhenAll(previous, result).ContinueWith(completed => { _ = completed.Exception; },
                     CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 return result;
+            }
+        }
+
+        /// <summary>
+        /// Sends a request on the account chain and limits it from when the chain sends it, so the time spent queued
+        /// behind other account requests does not count against <paramref name="timeout"/>.  The limit is started
+        /// inside the chain job and throws <see cref="TimeoutException"/> when it expires.  The chain itself still
+        /// holds the next account job until this request ends.
+        /// </summary>
+        internal async Task<T> SendTimedAsync<T>(Func<Task<T>> request, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            using var limit = new CancellationTokenSource();
+            Task<T> response = RequestAsync(() =>
+            {
+                limit.CancelAfter(timeout);
+                return request();
+            }, cancellationToken);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
+            try
+            {
+                return await response.WaitAsync(linked.Token);
+            }
+            catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Steam did not answer within {timeout.TotalSeconds:0} seconds.");
             }
         }
 
@@ -274,9 +333,16 @@ namespace SteamPrefill.Handlers.Steam
                 logonSuccess = HandleLogonResult(logonResult);
 
                 retryCount++;
-                if (retryCount >= MaxLoginRetries)
+                if (!logonSuccess && retryCount >= MaxLoginRetries)
                 {
-                    throw new SteamLoginException("Unable to login to Steam!  Try again in a few moments...");
+                    throw new SteamKit2.Authentication.AuthenticationException("Unable to login to Steam!  Try again in a few moments...", logonResult.Result);
+                }
+                if (!logonSuccess)
+                {
+                    // The next try starts on a new connection, once this one's close was handled, so that the close
+                    // cannot end the next try's wait.
+                    _steamClient.Disconnect();
+                    await _disconnected.Task.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
                 }
             }
 
@@ -397,7 +463,6 @@ namespace SteamPrefill.Handlers.Steam
         #region Logging into Steam
 
         private SteamUser.LoggedOnCallback _loggedOnCallbackResult;
-        private int _failedLogonAttempts;
 
         [SuppressMessage("Maintainability", "CA1508:Avoid dead conditional code", Justification = "while() loop is not infinite.  _loggedOnCallbackResult is set after logging into Steam")]
         [SuppressMessage("Naming", "VSTHRD200", Justification = "Retains the established method name.")]
@@ -406,6 +471,7 @@ namespace SteamPrefill.Handlers.Steam
             var timeoutAfter = DateTime.Now.AddSeconds(30);
             // Need to reset this global result value, as it will be populated once the logon callback completes
             _loggedOnCallbackResult = null;
+            _disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _loggedOn = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _logonRequested = true;
 
@@ -427,7 +493,6 @@ namespace SteamPrefill.Handlers.Steam
             return _loggedOnCallbackResult;
         }
 
-        [SuppressMessage("", "VSTHRD002:Synchronously waiting on tasks may cause deadlocks.", Justification = "Its not possible for this callback method to be async, must block synchronously")]
         private bool HandleLogonResult(SteamUser.LoggedOnCallback logonResult)
         {
             _steamId = logonResult.ClientSteamID;
@@ -448,25 +513,18 @@ namespace SteamPrefill.Handlers.Steam
                 return false;
             }
 
-            if (loggedOn.Result == EResult.InvalidPassword)
+            // Steam no longer accepts the saved login, for example after a password change.  It is erased, so the next
+            // sign-in asks for the password.
+            if (loggedOn.Result is EResult.InvalidPassword or EResult.InvalidSignature or EResult.AccessDenied
+                or EResult.Expired or EResult.Revoked)
             {
-                _failedLogonAttempts++;
-                if (_failedLogonAttempts == 3)
+                _ansiConsole.LogMarkupLine(Red("Steam refused the saved login!  Sign in again with your password."));
+                if (_sentLogin == null)
                 {
-                    _ansiConsole.LogMarkupLine(Red("Invalid username/password combination!  Check your login credential validity, and try again.."));
-                    throw new AuthenticationException("Invalid username/password");
+                    _userAccountStore.AccessToken = null;
+                    _userAccountStore.Save();
                 }
-
-                _logonDetails.Password = _userAccountStore.GetPasswordAsync(_ansiConsole, $"{Red("Invalid password!  Please re-enter your password!")}").GetAwaiter().GetResult();
-                return false;
-            }
-            // User previously authenticated, but changed their password such that the previous access token is no longer valid.
-            if (loggedOn.Result == EResult.AccessDenied)
-            {
-                _ansiConsole.LogMarkupLine(Red("Steam password was changed!  Current login token is no longer valid.  Re-authentication is required..."));
-                _logonDetails.Password = _userAccountStore.GetPasswordAsync(_ansiConsole, $"{Red("Please enter your password!")}").GetAwaiter().GetResult();
-                _userAccountStore.AccessToken = null;
-                return false;
+                throw new SteamKit2.Authentication.AuthenticationException($"Steam refused the saved login : {loggedOn.Result}", loggedOn.Result);
             }
             // SteamGuard code required
             if (loggedOn.Result == EResult.AccountLogonDenied)
@@ -481,8 +539,10 @@ namespace SteamPrefill.Handlers.Steam
             }
             if (loggedOn.Result != EResult.OK)
             {
-                throw new SteamLoginException($"Unable to login to Steam.  An unknown error occurred : {loggedOn.Result}");
+                throw new SteamKit2.Authentication.AuthenticationException($"Unable to login to Steam.  An unknown error occurred : {loggedOn.Result}", loggedOn.Result);
             }
+
+            if (_sentLogin != null) _userAccountStore.SetCredentialsFromToken(_sentLogin.Username, _sentLogin.RefreshToken);
 
             _ansiConsole.LogMarkupLine("Logged into Steam");
 
@@ -507,6 +567,7 @@ namespace SteamPrefill.Handlers.Steam
             _isConnecting = false;
             _connected.TrySetCanceled();
             _loggedOn.TrySetCanceled();
+            _disconnected.TrySetCanceled();
         }
 
         #endregion
@@ -518,12 +579,24 @@ namespace SteamPrefill.Handlers.Steam
         /// The license query is triggered on application startup, and requires busy-waiting to receive the callback
         /// </summary>
         [SuppressMessage("Naming", "VSTHRD200", Justification = "Retains the established method name.")]
-        public async Task WaitForLicenseCallback(CancellationToken cancellationToken = default)
+        public Task WaitForLicenseCallback(CancellationToken cancellationToken = default)
+            => WaitForLicenseCallback(TimeSpan.FromSeconds(45), cancellationToken);
+
+        [SuppressMessage("Naming", "VSTHRD200", Justification = "Retains the established method name.")]
+        internal async Task WaitForLicenseCallback(TimeSpan timeout, CancellationToken cancellationToken = default)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _authLost.Token);
             try
             {
-                await _licenses.Task.WaitAsync(TimeSpan.FromSeconds(45), linked.Token);
+                try
+                {
+                    await _licenses.Task.WaitAsync(timeout, linked.Token);
+                }
+                catch (TimeoutException) when (Volatile.Read(ref _licenseListVersion) != 0)
+                {
+                    // The license list arrived before the limit; each package request enforces its own 40 s limit.
+                    await _licenses.Task.WaitAsync(linked.Token);
+                }
             }
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -547,19 +620,38 @@ namespace SteamPrefill.Handlers.Steam
         private async Task LoadLicensesAsync(IReadOnlyCollection<LicenseListCallback.License> licenses, int version)
         {
             bool IsCurrent() => Volatile.Read(ref _licenseListVersion) == version;
-            try
+            // The sign-in waits for the first list, so that one is asked for once and its failure ends the sign-in.  A
+            // later list brings a change such as a bought game, and nothing else would ask for it again.
+            int triesLeft = _licenses.Task.IsCompletedSuccessfully ? MaxLicenseListTries : 1;
+            while (true)
             {
-                var timer = Stopwatch.StartNew();
-                await LicenseManager.LoadPackageInfo(licenses, IsCurrent);
-                if (!IsCurrent()) return;
-                WhileAuthenticated(() => _licenses.TrySetResult(true), _authLostToken);
-                _ansiConsole.LogMarkupLine($"Loaded {licenses.Count} account licenses", timer);
-            }
-            catch (OperationCanceledException) { if (IsCurrent()) _licenses.TrySetCanceled(); }
-            catch (Exception exception)
-            {
-                FileLogger.LogException("Unable to load account licenses", exception);
-                if (IsCurrent()) _licenses.TrySetException(exception);
+                triesLeft--;
+                try
+                {
+                    Stopwatch timer = Stopwatch.StartNew();
+                    await LicenseManager.LoadPackageInfo(licenses, IsCurrent);
+                    if (!IsCurrent()) return;
+                    WhileAuthenticated(() => _licenses.TrySetResult(true), _authLostToken);
+                    _ansiConsole.LogMarkupLine($"Loaded {licenses.Count} account licenses", timer);
+                    return;
+                }
+                catch (OperationCanceledException) when (_authLost.IsCancellationRequested)
+                {
+                    if (IsCurrent()) _licenses.TrySetCanceled();
+                    return;
+                }
+                catch (Exception exception)
+                {
+                    // SteamKit ends a request Steam never answers as a canceled task.
+                    FileLogger.LogException("Unable to load account licenses", exception);
+                    if (triesLeft > 0 && IsCurrent() && IsAuthenticated) continue;
+                    if (IsCurrent())
+                    {
+                        if (exception is OperationCanceledException) _licenses.TrySetCanceled();
+                        else _licenses.TrySetException(exception);
+                    }
+                    return;
+                }
             }
         }
 

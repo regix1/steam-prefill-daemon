@@ -57,14 +57,12 @@ namespace SteamPrefill.Models
 
         public bool IsInvalidApp => Type == null;
 
-        public int? MinutesPlayed2Weeks { get; set; }
-
         public List<Category> Categories { get; init; }
 
         public AppInfo(Steam3Session steamSession, uint appId, KeyValue rootKeyValue)
         {
             AppId = appId;
-            Name = rootKeyValue["common"]["name"].Value.EscapeMarkup();
+            Name = rootKeyValue["common"]["name"].Value ?? string.Empty;
 
 
             AppType.TryFromValue(rootKeyValue["common"]["type"].ToLowerCaseString(), out var appType);
@@ -108,7 +106,9 @@ namespace SteamPrefill.Models
 
             Categories = rootKeyValue["common"]["category"]
                          .Children
-                         .Select(e => (Category)int.Parse(e.Name.Replace("category_", "")))
+                         .Select(e => int.TryParse(e.Name.Replace("category_", ""), out int category) ? (Category?)category : null)
+                         .Where(e => e.HasValue)
+                         .Select(e => e.Value)
                          .ToList();
         }
 

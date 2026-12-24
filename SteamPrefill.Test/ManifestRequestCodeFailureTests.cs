@@ -47,8 +47,7 @@ public sealed class ManifestRequestCodeFailureTests
     public async Task SignInLostWhileTheManifestCodeWaitsItsTurn_EndsTheReadAsALostSignIn()
     {
         var console = new TestConsole();
-        using var session = new Steam3Session(console);
-        PrivateField(session, "_isAuthenticated").SetValue(session, true);
+        using Steam3Session session = LicenseManagerTests.CreateAuthenticatedSession();
         var pool = new CdnPool(console, () => Task.FromResult(Array.Empty<Server>()));
         pool.AvailableServerEndpoints.Push(CreateCdnServer("edge"));
         var handler = new ManifestHandler(console, pool, session);
@@ -75,5 +74,94 @@ public sealed class ManifestRequestCodeFailureTests
             ahead.TrySetResult(1);
             File.Delete(depot.ManifestFileName);
         }
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task ManifestCodeQueuedBehindSlowRequest_Succeeds()
+    {
+        var console = new TestConsole();
+        using var session = new Steam3Session(console, requestTimeout: TimeSpan.FromSeconds(90));
+        PrivateField(session, "_isAuthenticated").SetValue(session, true);
+        var pool = new CdnPool(console, () => Task.FromResult(Array.Empty<Server>()));
+        pool.AvailableServerEndpoints.Push(CreateCdnServer("edge"));
+        var handler = new ManifestHandler(
+            console,
+            pool,
+            _ => session.SendTimedAsync(() => Task.FromResult(42UL), TimeSpan.FromSeconds(15), session.AuthLostToken),
+            (_, _, _) => Task.FromResult(new DepotManifest { Files = new List<DepotManifest.FileData>() }));
+        DepotInfo depot = CreateUncachedDepot();
+        try
+        {
+            Task<int> ahead = session.RequestAsync(async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(20));
+                return 0;
+            });
+
+            (List<Manifest> manifests, List<DepotInfo> skipped) = await handler.GetAllManifestsAsync(new List<DepotInfo> { depot });
+
+            Assert.Single(manifests);
+            Assert.Empty(skipped);
+            await ahead;
+        }
+        finally
+        {
+            File.Delete(depot.ManifestFileName);
+        }
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task ManifestCodeUnansweredOnQueue_EndsAsSteamFailureAfterOneTry()
+    {
+        var console = new TestConsole();
+        using Steam3Session session = LicenseManagerTests.CreateAuthenticatedSession();
+        var pool = new CdnPool(console, () => Task.FromResult(Array.Empty<Server>()));
+        pool.AvailableServerEndpoints.Push(CreateCdnServer("edge"));
+        int codeRequests = 0;
+        var neverAnswers = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new ManifestHandler(
+            console,
+            pool,
+            _ =>
+            {
+                Interlocked.Increment(ref codeRequests);
+                return session.SendTimedAsync(() => neverAnswers.Task, TimeSpan.FromSeconds(15), session.AuthLostToken);
+            },
+            (_, _, _) => Task.FromResult(new DepotManifest { Files = new List<DepotManifest.FileData>() }));
+        DepotInfo depot = CreateUncachedDepot();
+        try
+        {
+            Exception? failure = await Record.ExceptionAsync(() => handler.GetAllManifestsAsync(new List<DepotInfo> { depot }));
+
+            Assert.True(failure is SteamConnectionException { Failure: SteamFailure.GameDetailsUnavailable },
+                $"an unanswered manifest code did not end the read as a Steam failure: {failure}");
+            Assert.Equal(1, codeRequests);
+        }
+        finally
+        {
+            neverAnswers.TrySetCanceled();
+            File.Delete(depot.ManifestFileName);
+        }
+    }
+
+    [Fact(Timeout = 90_000)]
+    public async Task ServerListQueuedBehindSlowRequest_Succeeds()
+    {
+        var console = new TestConsole();
+        using var session = new Steam3Session(console, requestTimeout: TimeSpan.FromSeconds(90));
+        PrivateField(session, "_isAuthenticated").SetValue(session, true);
+        Server[] servers = Enumerable.Range(0, 5).Select(index => CreateCdnServer($"edge-{index}")).ToArray();
+        var pool = new CdnPool(console, () => session.SendTimedAsync(() => Task.FromResult(servers), TimeSpan.FromSeconds(15), session.AuthLostToken));
+
+        Task<int> ahead = session.RequestAsync(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(62));
+            return 0;
+        });
+
+        await pool.PopulateAvailableServersAsync();
+
+        Assert.Equal(5, pool.AvailableServerEndpoints.Count);
+        await ahead;
     }
 }

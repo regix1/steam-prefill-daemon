@@ -49,12 +49,6 @@ public interface ISteamAuthProvider
     /// Called when the auth token has expired and new credentials are needed.
     /// </summary>
     Task<string> GetNewPasswordAsync(string message, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Called when the previous access token is stored and password is not required.
-    /// Returns null to skip password entry, or a password if one is available.
-    /// </summary>
-    Task<string?> GetCachedPasswordAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -108,9 +102,6 @@ public class StaticAuthProvider : ISteamAuthProvider
 
     public Task<string> GetNewPasswordAsync(string message, CancellationToken cancellationToken = default)
         => Task.FromResult(_password);
-
-    public Task<string?> GetCachedPasswordAsync(CancellationToken cancellationToken = default)
-        => Task.FromResult<string?>(_password);
 }
 
 /// <summary>

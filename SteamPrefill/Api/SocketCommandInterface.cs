@@ -195,7 +195,7 @@ public sealed class SocketCommandInterface : IDisposable
     {
         lock (_lifecycle)
         {
-            if (!_isLoggedIn && !_isLoggingIn) StartLogin(null, null);
+            if (!_isLoggedIn && !_isLoggingIn && StartLogin(request, null) is { } refusal) return Task.FromResult(refusal);
             return Task.FromResult(new CommandResponse
             {
                 Id = request.Id,
@@ -206,11 +206,12 @@ public sealed class SocketCommandInterface : IDisposable
         }
     }
 
-    private void StartLogin(string? username, string? token)
+    // Returns the refusal while an ended run still waits for its last account request, and null once the sign-in started.
+    private CommandResponse? StartLogin(CommandRequest request, AutoLoginCredentials? sentLogin)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _cts.Token.ThrowIfCancellationRequested();
-        if (_prefillOperation.IsRunning) throw new InvalidOperationException("Active operations must drain before login.");
+        if (_prefillOperation.IsRunning) return new CommandResponse { Id = request.Id, Success = false, Error = "Active operations must drain before login.", ErrorCode = "prefill-active" };
         var previous = _api;
         var previousLogin = _loginTask;
         var generation = ++_loginGeneration;
@@ -231,14 +232,9 @@ public sealed class SocketCommandInterface : IDisposable
                 save();
             }
         }
-        api = new SteamPrefillApi(_authProvider, _progress, Commit, _clock, _protocol.MaxConcurrentRequests);
+        api = new SteamPrefillApi(_authProvider, _progress, Commit, _clock, _protocol.MaxConcurrentRequests, sentLogin);
         _api = api;
         api.AuthenticationLost += result => HandleAuthenticationLost(api, generation, result);
-        if (username != null && token != null)
-        {
-            var account = UserAccountStore.LoadFromFile(Commit);
-            account.SetCredentialsFromToken(username, token);
-        }
         _loginTask = Task.Run(async () =>
         {
             try
@@ -269,7 +265,7 @@ public sealed class SocketCommandInterface : IDisposable
                         {
                             _signOutCode = SignOutCodeAfterUnfinishedSignIn(ex);
                             _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login",
-                                "Steam sign-in did not complete. Sign in again.", _signOutCode);
+                                "Steam sign-in did not complete. Sign in again.", FailedSignInPushCode(ex));
                         }
                         _isLoggingIn = false;
                     }
@@ -287,6 +283,7 @@ public sealed class SocketCommandInterface : IDisposable
                 cancellation.Dispose();
             }
         });
+        return null;
     }
 
     private void HandleAuthenticationLost(SteamPrefillApi api, long generation, EResult? result)
@@ -322,6 +319,13 @@ public sealed class SocketCommandInterface : IDisposable
             : new SteamConnectionException(SteamFailure.AuthLost).ErrorCode;
     }
 
+    // The push sent when a sign-in fails carries login-failed for a refusal from Steam without
+    // changing _signOutCode, so later status replies do not repeat it.
+    private string? FailedSignInPushCode(Exception failure) =>
+        failure is SteamKit2.Authentication.AuthenticationException refused && !ConnectionWentAway(refused.Result)
+            ? "login-failed"
+            : SignOutCodeAfterUnfinishedSignIn(failure);
+
     // Steam results that mean the connection or its server went away, as opposed to the account being
     // signed out (SteamKit2 marks TryAnotherCM and ServiceUnavailable log-offs as a bad server).
     private static bool ConnectionWentAway(EResult result) =>
@@ -337,6 +341,9 @@ public sealed class SocketCommandInterface : IDisposable
         lock (_lifecycle)
         {
             if (onlyLogin && !_isLoggingIn) return;
+            // Before anything ends: when the saved login cannot be deleted this throws, the log out is answered as
+            // failed, and the session stays as it was.
+            if (erase) EraseAccountStore(_progress);
             ++_loginGeneration;
             _pendingAutoLoginChallenges.Clear();
             api = _api;
@@ -349,7 +356,6 @@ public sealed class SocketCommandInterface : IDisposable
             completion = _prefillOperation.CancelAllAndWaitAsync();
             if (erase)
             {
-                EraseAccountStore(_progress);
                 _signOutCode = null;
             }
             else if (onlyLogin)
@@ -680,7 +686,7 @@ public sealed class SocketCommandInterface : IDisposable
                         Error = "The sign-in attempt has ended. Sign in again.",
                         CompletedAt = DateTime.UtcNow
                     };
-                if (!_isLoggedIn && !_isLoggingIn) StartLogin(autoLoginData.Username, autoLoginData.RefreshToken);
+                if (!_isLoggedIn && !_isLoggingIn && StartLogin(request, autoLoginData) is { } refusal) return refusal;
                 login = _loginTask;
                 acceptedApi = _api;
                 acceptedGeneration = _loginGeneration;
@@ -1357,26 +1363,23 @@ public sealed class SocketCommandInterface : IDisposable
 
     }
 
-    /// <summary>Removes credentials only for an accepted explicit logout.</summary>
-    private static void EraseAccountStore(IPrefillProgress? progress = null)
+    /// <summary>
+    /// Removes credentials only for an accepted explicit logout. Throws when the saved login cannot be deleted, so
+    /// that it is never reported as forgotten.
+    /// </summary>
+    private static void EraseAccountStore(SocketProgress progress)
     {
-        TryDeleteAccountStoreFile(AppConfig.AccountSettingsStorePath, "Account credentials", progress);
-        TryDeleteAccountStoreFile(TokenStorageEncryption.KeyFilePath, "Storage key", progress);
-    }
+        try { File.Delete(AppConfig.AccountSettingsStorePath); }
+        catch (DirectoryNotFoundException) { /* Without its folder no login is saved. */ }
+        progress.OnLog(LogLevel.Info, "No account credentials are left on disk");
 
-    private static void TryDeleteAccountStoreFile(string path, string label, IPrefillProgress? progress)
-    {
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-                progress?.OnLog(LogLevel.Info, $"{label} removed from disk");
-            }
+            if (File.Exists(TokenStorageEncryption.KeyFilePath)) File.Delete(TokenStorageEncryption.KeyFilePath);
         }
         catch (Exception ex)
         {
-            FileLogger.LogException($"Could not remove {label.ToLowerInvariant()} from disk", ex);
+            FileLogger.LogException("Could not remove storage key from disk", ex);
         }
     }
 

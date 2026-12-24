@@ -220,6 +220,11 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
                     {
                         auth._progress.OnLog(LogLevel.Info, "Steam did not accept the code typed during the phone approval; asking again");
                     }
+                    // SteamKit ends a send Steam never answers as a canceled task.
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        auth._progress.OnLog(LogLevel.Warning, "Steam did not answer the code typed during the phone approval; asking again");
+                    }
                 }
             }
             // The sign-in ended (this registration's dispose, or a cancel-login clearing the pending request).
@@ -255,9 +260,6 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
         _progress.OnLog(LogLevel.Warning, message);
         return RequestSecureCredentialAsync("password", null, cancellationToken);
     }
-
-    public Task<string?> GetCachedPasswordAsync(CancellationToken cancellationToken = default)
-        => Task.FromResult<string?>(null); // Always requires secure credential exchange
 
     /// <summary>
     /// Cancels any pending credential request.

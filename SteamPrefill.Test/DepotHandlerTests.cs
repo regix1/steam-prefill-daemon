@@ -441,5 +441,33 @@ namespace SteamPrefill.Test
             Assert.Single(depots);
             Assert.Same(validDepot, depots[0]);
         }
+
+        [Fact]
+        public async Task DepotWithAnEmptySystemList_IsIncluded()
+        {
+            var config = new KeyValue("config") { Children = { new KeyValue("oslist", "") } };
+            var depot = new DepotInfo(new KeyValue("123") { Children = { config } }, 222) { ManifestId = 5555 };
+
+            Assert.Single(await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), new List<DepotInfo> { depot }));
+        }
+
+        [Fact]
+        public void ReleaseDateOutsideTheCalendar_ReadsAsNoDate()
+        {
+            using var steam3 = new Steam3Session(null);
+            var common = new KeyValue("common") { Children = { new KeyValue("original_release_date", "99999999999999") } };
+
+            Assert.Null(new AppInfo(steam3, 222, new KeyValue { Children = { common } }).ReleaseDate);
+        }
+
+        [Fact]
+        public void CategoryWithoutANumber_IsLeftOut()
+        {
+            using var steam3 = new Steam3Session(null);
+            var category = new KeyValue("category") { Children = { new KeyValue("category_19", "1"), new KeyValue("category_new", "1") } };
+            var app = new AppInfo(steam3, 222, new KeyValue { Children = { new KeyValue("common") { Children = { category } } } });
+
+            Assert.Equal(new[] { Category.Mods }, app.Categories);
+        }
     }
 }

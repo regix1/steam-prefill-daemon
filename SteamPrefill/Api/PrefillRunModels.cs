@@ -216,7 +216,6 @@ namespace SteamPrefill.Api
     {
         public uint AppId { get; init; }
         public string Name { get; init; } = string.Empty;
-        public int MinutesPlayedLast2Weeks { get; init; }
         public DateOnly? ReleaseDate { get; init; }
     }
 

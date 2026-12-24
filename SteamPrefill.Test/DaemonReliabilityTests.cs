@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -33,8 +34,7 @@ public sealed class DaemonReliabilityTests
         using var session = new Steam3Session(new TestConsole());
         typeof(Steam3Session).GetField("_isAuthenticated", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(session, !lost);
         var cause = new AsyncJobFailedException();
-        var tokens = (SteamApps.PICSTokensCallback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamApps.PICSTokensCallback));
-        typeof(SteamApps.PICSTokensCallback).GetProperty(nameof(SteamApps.PICSTokensCallback.AppTokens))!.SetValue(tokens, new Dictionary<uint, ulong>());
+        SteamApps.PICSTokensCallback tokens = AppSteamLeavesOutTests.CreateEmptyTokensCallback();
         var handler = new AppInfoHandler(new TestConsole(), session, session.LicenseManager,
             _ => productStage ? Task.FromResult(tokens) : Task.FromException<SteamApps.PICSTokensCallback>(cause),
             _ => Task.FromException<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet>(cause));
@@ -243,7 +243,7 @@ public sealed class DaemonReliabilityTests
         Assert.Equal(CacheOutcome.Unknown, expiredStatus.Outcome);
         Assert.Equal(CacheReason.DeadlineReached, expiredStatus.Reason);
         apps.Verify(handler => handler.RetrieveAppMetadataAsync(
-            It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()), Times.Never);
 
         var current = await InvokeAsync(commands, new CommandRequest
         {
@@ -356,8 +356,7 @@ public sealed class DaemonReliabilityTests
         typeof(Steam3Session).GetField("_isAuthenticated", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(session, true);
         session.LicenseManager._userLicenses.OwnedAppIds.Add(222);
         var cause = new AsyncJobFailedException();
-        var tokens = (SteamApps.PICSTokensCallback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamApps.PICSTokensCallback));
-        typeof(SteamApps.PICSTokensCallback).GetProperty(nameof(SteamApps.PICSTokensCallback.AppTokens))!.SetValue(tokens, new Dictionary<uint, ulong>());
+        SteamApps.PICSTokensCallback tokens = AppSteamLeavesOutTests.CreateEmptyTokensCallback();
         var handler = new AppInfoHandler(new TestConsole(), session, session.LicenseManager,
             _ => productStage ? Task.FromResult(tokens) : Task.FromException<SteamApps.PICSTokensCallback>(cause),
             _ => Task.FromException<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet>(cause));
@@ -609,6 +608,35 @@ public sealed class DaemonReliabilityTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => requestTask);
         response.TrySetCanceled();
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task CdnServerRequestSteamNeverAnswers_IsRetriedAndEndsAsExhausted()
+    {
+        int requests = 0;
+        var pool = new CdnPool(new TestConsole(), () =>
+        {
+            Interlocked.Increment(ref requests);
+            return Task.FromCanceled<Server[]>(new CancellationToken(canceled: true));
+        });
+
+        Exception? failure = await Record.ExceptionAsync(() => pool.PopulateAvailableServersAsync());
+
+        Assert.True(failure is CdnExhaustionException && requests == 4,
+            $"four unanswered requests should end as an empty pool, got {requests} requests and {failure?.GetType().Name}: {failure?.Message}");
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task CdnServerRequestAfterALostSignIn_EndsAsAuthLost()
+    {
+        using var session = new Steam3Session(new TestConsole());
+        var pool = new CdnPool(new TestConsole(), session);
+        session.Disconnect();
+
+        Exception? failure = await Record.ExceptionAsync(() => pool.PopulateAvailableServersAsync());
+
+        Assert.True(failure is SteamConnectionException { Failure: SteamFailure.AuthLost },
+            $"a lost sign-in ended the server request with {failure?.GetType().Name}: {failure?.Message}");
     }
 
     [Fact]
@@ -1305,7 +1333,6 @@ public sealed class DaemonReliabilityTests
         var appInfoHandler = new Mock<AppInfoHandler>(console, steam3, steam3.LicenseManager);
         appInfoHandler.Setup(e => e.RetrieveAppMetadataAsync(
                           It.IsAny<List<uint>>(),
-                          It.IsAny<bool>(),
                           It.IsAny<CancellationToken>()))
                       .Returns(Task.CompletedTask);
         appInfoHandler.Setup(e => e.GetAvailableGamesByIdAsync(
@@ -1372,7 +1399,6 @@ public sealed class DaemonReliabilityTests
         var appInfoHandler = new Mock<AppInfoHandler>(console, steam3, steam3.LicenseManager);
         appInfoHandler.Setup(e => e.RetrieveAppMetadataAsync(
                           It.IsAny<List<uint>>(),
-                          It.IsAny<bool>(),
                           It.IsAny<CancellationToken>()))
                       .Returns(Task.CompletedTask);
         appInfoHandler.Setup(e => e.GetAvailableGamesByIdAsync(
@@ -1442,7 +1468,6 @@ public sealed class DaemonReliabilityTests
         var appInfoHandler = new Mock<AppInfoHandler>(console, steam3, steam3.LicenseManager);
         appInfoHandler.Setup(e => e.RetrieveAppMetadataAsync(
                           It.IsAny<List<uint>>(),
-                          It.IsAny<bool>(),
                           It.IsAny<CancellationToken>()))
                       .Returns(Task.CompletedTask);
         appInfoHandler.Setup(e => e.GetAvailableGamesByIdAsync(
@@ -1511,7 +1536,6 @@ public sealed class DaemonReliabilityTests
         var appInfoHandler = new Mock<AppInfoHandler>(console, steam3, steam3.LicenseManager);
         appInfoHandler.Setup(e => e.RetrieveAppMetadataAsync(
                           It.IsAny<List<uint>>(),
-                          It.IsAny<bool>(),
                           It.IsAny<CancellationToken>()))
                       .Returns(Task.CompletedTask);
         appInfoHandler.Setup(e => e.GetAvailableGamesByIdAsync(
@@ -1586,7 +1610,6 @@ public sealed class DaemonReliabilityTests
         var appInfoHandler = new Mock<AppInfoHandler>(console, steam3, steam3.LicenseManager);
         appInfoHandler.Setup(e => e.RetrieveAppMetadataAsync(
                           It.IsAny<List<uint>>(),
-                          It.IsAny<bool>(),
                           It.IsAny<CancellationToken>()))
                       .Returns(Task.CompletedTask);
         appInfoHandler.Setup(e => e.GetAvailableGamesByIdAsync(
@@ -1686,7 +1709,7 @@ public sealed class DaemonReliabilityTests
 
         var apps = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
         apps.Setup(handler => handler.RetrieveAppMetadataAsync(
-                It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         apps.Setup(handler => handler.GetAvailableGamesByIdAsync(
                 It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
@@ -1846,7 +1869,7 @@ public sealed class DaemonReliabilityTests
 
         var apps = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
         apps.Setup(handler => handler.RetrieveAppMetadataAsync(
-                It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         apps.Setup(handler => handler.GetAvailableGamesByIdAsync(
                 It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
@@ -1918,7 +1941,7 @@ public sealed class DaemonReliabilityTests
         app.Depots.Add(depot);
         var apps = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
         apps.Setup(handler => handler.RetrieveAppMetadataAsync(
-                It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         apps.Setup(handler => handler.GetAvailableGamesByIdAsync(
                 It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
@@ -1979,7 +2002,7 @@ public sealed class DaemonReliabilityTests
         app.Depots.Add(depot);
         var apps = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
         apps.Setup(handler => handler.RetrieveAppMetadataAsync(
-                It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         apps.Setup(handler => handler.GetAvailableGamesByIdAsync(
                 It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
@@ -2043,7 +2066,7 @@ public sealed class DaemonReliabilityTests
         app.Depots.Add(depot);
         var apps = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
         apps.Setup(handler => handler.RetrieveAppMetadataAsync(
-                It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         apps.Setup(handler => handler.GetAvailableGamesByIdAsync(
                 It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
@@ -2132,7 +2155,7 @@ public sealed class DaemonReliabilityTests
 
         var apps = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
         apps.Setup(handler => handler.RetrieveAppMetadataAsync(
-                It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         apps.Setup(handler => handler.GetAvailableGamesByIdAsync(
                 It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
@@ -2218,7 +2241,7 @@ public sealed class DaemonReliabilityTests
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var apps = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
         apps.Setup(handler => handler.RetrieveAppMetadataAsync(
-                It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         apps.Setup(handler => handler.GetAvailableGamesByIdAsync(
                 It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
@@ -2289,7 +2312,7 @@ public sealed class DaemonReliabilityTests
         });
         var apps = new Mock<AppInfoHandler>(console, session, session.LicenseManager);
         apps.Setup(handler => handler.RetrieveAppMetadataAsync(
-                It.IsAny<List<uint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         apps.Setup(handler => handler.GetAvailableGamesByIdAsync(
                 It.IsAny<List<uint>>(), It.IsAny<CancellationToken>()))
@@ -2527,6 +2550,208 @@ public sealed class DaemonReliabilityTests
         Assert.Equal("auth-lost", CodeFor(new SteamKit2.Authentication.AuthenticationException("unavailable", EResult.ServiceUnavailable)));
         Assert.Equal("auth-lost", CodeFor(waitTimeout));
         Assert.Equal("auth-lost", CodeFor(new InvalidOperationException("The connection to Steam was lost.")));
+    }
+
+    [Fact]
+    public async Task FailedSignInPushCode_DistinguishesSteamRefusalsFromTimeoutsAndDrops()
+    {
+        using var commands = new SocketCommandInterface(GetFreeTcpPort());
+        MethodInfo signOutHelper = typeof(SocketCommandInterface)
+            .GetMethod("SignOutCodeAfterUnfinishedSignIn", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var refused = new SteamKit2.Authentication.AuthenticationException("refused", EResult.InvalidPassword);
+
+        Assert.Equal("login-failed", InvokeFailedSignInPushCode(commands, refused));
+        Assert.Equal("login-failed", InvokeFailedSignInPushCode(commands, new SteamKit2.Authentication.AuthenticationException("rate limited", EResult.RateLimitExceeded)));
+        Assert.Equal("auth-lost", InvokeFailedSignInPushCode(commands, new SteamKit2.Authentication.AuthenticationException("try another", EResult.TryAnotherCM)));
+        Assert.Equal("auth-lost", InvokeFailedSignInPushCode(commands, new SteamKit2.Authentication.AuthenticationException("unavailable", EResult.ServiceUnavailable)));
+        Assert.Null(InvokeFailedSignInPushCode(commands, new System.Security.Authentication.AuthenticationException("Authentication session expired.")));
+        Assert.Null(InvokeFailedSignInPushCode(commands, new System.Security.Authentication.AuthenticationException("Timeout waiting for 2fa credential")));
+        Assert.Equal("auth-lost", InvokeFailedSignInPushCode(commands, new SteamConnectionException(SteamFailure.AuthLost)));
+
+        string? storedCode = (string?)signOutHelper.Invoke(commands, new object?[] { refused });
+        PrivateField(commands, "_signOutCode").SetValue(commands, storedCode);
+        StatusData status = Assert.IsType<StatusData>((await InvokeAsync(commands,
+            new CommandRequest { Id = "status-1", Type = "status" })).Data);
+        Assert.Null(status.ErrorCode);
+    }
+
+    [Theory]
+    [InlineData(EResult.RateLimitExceeded, "login-failed")]
+    [InlineData(EResult.TryAnotherCM, "auth-lost")]
+    public async Task RefusedLogonResult_ThrowsTypedResultAndMapsPushCode(EResult logonResult, string expectedPushCode)
+    {
+        using var commands = new SocketCommandInterface(GetFreeTcpPort());
+        using var session = new Steam3Session(new TestConsole(), new StaticAuthProvider("test", "test"));
+
+        Exception? failure = await RunLoginWithLogonResultsAsync(session, disconnectAfterRefusal: false, logonResult);
+
+        SteamKit2.Authentication.AuthenticationException refused = Assert.IsType<SteamKit2.Authentication.AuthenticationException>(failure);
+        Assert.Equal(logonResult, refused.Result);
+        Assert.Equal(expectedPushCode, InvokeFailedSignInPushCode(commands, refused));
+        var store = (SteamPrefill.Settings.UserAccountStore)PrivateField(session, "_userAccountStore").GetValue(session)!;
+        Assert.True(store.AccessTokenIsValid(), $"{logonResult} says nothing about the saved login, but it was erased");
+    }
+
+    [Fact]
+    public async Task FiveRefusedLogons_ThrowRefusalAndPushLoginFailed()
+    {
+        using var commands = new SocketCommandInterface(GetFreeTcpPort());
+        using var session = new Steam3Session(ConsoleWithCodes(5), new StaticAuthProvider("test", "test"));
+
+        Exception? failure = await RunLoginWithLogonResultsAsync(session, disconnectAfterRefusal: true,
+            EResult.AccountLoginDeniedNeedTwoFactor, EResult.TwoFactorCodeMismatch, EResult.TwoFactorCodeMismatch,
+            EResult.TwoFactorCodeMismatch, EResult.TwoFactorCodeMismatch);
+
+        SteamKit2.Authentication.AuthenticationException refused = Assert.IsType<SteamKit2.Authentication.AuthenticationException>(failure);
+        Assert.Equal(EResult.TwoFactorCodeMismatch, refused.Result);
+        Assert.Equal("login-failed", InvokeFailedSignInPushCode(commands, refused));
+    }
+
+    // Steam closes the connection after each refused code, and the good log-on after them is still kept.
+    [Fact]
+    public async Task FifthLogonThatSucceeds_SignsIn()
+    {
+        using var session = new Steam3Session(ConsoleWithCodes(4), new StaticAuthProvider("test", "test"));
+
+        Exception? failure = await RunLoginWithLogonResultsAsync(session, disconnectAfterRefusal: true,
+            EResult.AccountLoginDeniedNeedTwoFactor, EResult.TwoFactorCodeMismatch, EResult.TwoFactorCodeMismatch,
+            EResult.TwoFactorCodeMismatch, EResult.OK);
+
+        Assert.True(failure == null && session.IsAuthenticated,
+            $"the fifth log-on succeeded, but the sign-in ended with {failure?.GetType().Name}: {failure?.Message}, signed in: {session.IsAuthenticated}");
+    }
+
+    // Closing the session while LoginToSteamAsync awaits the previous connection's close ends the wait at once.
+    [Fact(Timeout = 30_000)]
+    public async Task DisconnectDuringReconnectWait_EndsLoginWithoutWaitingForTimeout()
+    {
+        using var session = new Steam3Session(ConsoleWithCodes(1), new StaticAuthProvider("test", "test"));
+        var store = (SteamPrefill.Settings.UserAccountStore)PrivateField(session, "_userAccountStore").GetValue(session)!;
+        store.AccessToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(30)));
+        var client = (SteamClient)PrivateField(session, "_steamClient").GetValue(session)!;
+        AppSteamLeavesOutTests.SetConnected(client);
+        FieldInfo loggedOnField = PrivateField(session, "_loggedOn");
+        FieldInfo disconnectedField = PrivateField(session, "_disconnected");
+        object? firstLoggedOn = loggedOnField.GetValue(session);
+
+        Task loginTask = session.LoginToSteamAsync();
+        await ConcurrentPrefillTests.WaitUntilAsync(() => !ReferenceEquals(loggedOnField.GetValue(session), firstLoggedOn));
+        var disconnected = (TaskCompletionSource)disconnectedField.GetValue(session)!;
+        var loggedOn = (SteamUser.LoggedOnCallback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamUser.LoggedOnCallback));
+        typeof(SteamUser.LoggedOnCallback).GetProperty(nameof(SteamUser.LoggedOnCallback.Result))!.SetValue(loggedOn, EResult.AccountLoginDeniedNeedTwoFactor);
+        AppSteamLeavesOutTests.PostCallback(client, new JobID(0), loggedOn);
+        await Task.Delay(100);
+
+        Assert.False(disconnected.Task.IsCompleted);
+        session.Disconnect();
+
+        Exception? failure = await Record.ExceptionAsync(() => loginTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(disconnected.Task.IsCanceled, "Disconnect did not cancel the reconnect wait");
+        Assert.IsAssignableFrom<OperationCanceledException>(failure);
+    }
+
+    private static TestConsole ConsoleWithCodes(int count)
+    {
+        var console = new TestConsole();
+        for (int index = 0; index < count; index++)
+        {
+            console.Input.PushTextWithEnter("12345");
+        }
+        return console;
+    }
+
+    [Fact]
+    public async Task DroppedConnectionBesideOpenPhoneApproval_ReportsAuthLost()
+    {
+        using var commands = new SocketCommandInterface(GetFreeTcpPort());
+        await commands.StartAsync();
+        SocketAuthProvider auth = (SocketAuthProvider)PrivateField(commands, "_authProvider").GetValue(commands)!;
+        using var cts = new CancellationTokenSource();
+        using IDisposable registration = auth.OnPhoneApprovalCode(_ => Task.CompletedTask);
+        Task phoneWait = auth.GetDeviceConfirmationAsync(cts.Token);
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (auth.CurrentChallengeId is null && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+        Assert.NotNull(auth.CurrentChallengeId);
+
+        cts.Cancel();
+        registration.Dispose();
+        await Record.ExceptionAsync(() => phoneWait.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Null(auth.CurrentChallengeId);
+        Assert.Equal("auth-lost", InvokeFailedSignInPushCode(commands, new SteamConnectionException(SteamFailure.AuthLost)));
+    }
+
+    internal static string? InvokeFailedSignInPushCode(SocketCommandInterface commands, Exception failure) =>
+        (string?)typeof(SocketCommandInterface)
+            .GetMethod("FailedSignInPushCode", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(commands, new object[] { failure });
+
+    internal static async Task<Exception?> RunLoginWithLogonResultsAsync(Steam3Session session, bool disconnectAfterRefusal, params EResult[] results)
+    {
+        var store = (SteamPrefill.Settings.UserAccountStore)PrivateField(session, "_userAccountStore").GetValue(session)!;
+        store.AccessToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(30)));
+        var client = (SteamClient)PrivateField(session, "_steamClient").GetValue(session)!;
+        AppSteamLeavesOutTests.SetConnected(client);
+        FieldInfo loggedOnField = PrivateField(session, "_loggedOn");
+        object? previousTcs = loggedOnField.GetValue(session);
+        object? firstTcs = previousTcs;
+
+        Task loginTask = session.LoginToSteamAsync();
+        bool stoppedEarly = false;
+        foreach (EResult result in results)
+        {
+            if (disconnectAfterRefusal && !ReferenceEquals(previousTcs, firstTcs))
+            {
+                PostDisconnected(client);
+            }
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (ReferenceEquals(loggedOnField.GetValue(session), previousTcs))
+            {
+                if (loginTask.IsCompleted)
+                {
+                    stoppedEarly = true;
+                    break;
+                }
+                if (DateTime.UtcNow >= deadline)
+                {
+                    throw new TimeoutException($"Login did not start attempt for {result}. Fault: {loginTask.Exception}");
+                }
+                await Task.Delay(10);
+            }
+            if (stoppedEarly)
+            {
+                break;
+            }
+            previousTcs = loggedOnField.GetValue(session);
+            var loggedOn = (SteamUser.LoggedOnCallback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamUser.LoggedOnCallback));
+            typeof(SteamUser.LoggedOnCallback).GetProperty(nameof(SteamUser.LoggedOnCallback.Result))!.SetValue(loggedOn, result);
+            AppSteamLeavesOutTests.PostCallback(client, new JobID(0), loggedOn);
+        }
+
+        if (disconnectAfterRefusal)
+        {
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!loginTask.IsCompleted && ReferenceEquals(loggedOnField.GetValue(session), previousTcs) && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+            if (!loginTask.IsCompleted && !ReferenceEquals(loggedOnField.GetValue(session), previousTcs))
+            {
+                PostDisconnected(client);
+            }
+        }
+
+        return await Record.ExceptionAsync(() => loginTask.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    private static void PostDisconnected(SteamClient client)
+    {
+        var disconnected = (SteamClient.DisconnectedCallback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamClient.DisconnectedCallback));
+        AppSteamLeavesOutTests.PostCallback(client, new JobID(0), disconnected);
     }
 
     [Fact]

@@ -181,10 +181,15 @@
                     continue;
                 }
 
-                AppInfo containingApp = await _appInfoHandler.GetAppInfoAsync(
+                AppInfo containingApp = await _appInfoHandler.FindAppAsync(
                     depot.ManifestRequestAppId,
                     cancellationToken);
-                if (containingApp.IsInvalidApp)
+                if (containingApp == null || containingApp.IsInvalidApp)
+                {
+                    continue;
+                }
+
+                if (depot.HasOnlyUnknownTargets)
                 {
                     continue;
                 }
@@ -228,9 +233,14 @@
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 // Shared depots will have to go get the manifest id from the original app's depot
-                var linkedApp = await _appInfoHandler.GetAppInfoAsync(
+                AppInfo linkedApp = await _appInfoHandler.FindAppAsync(
                     depotInfo.DepotFromApp.Value,
                     cancellationToken);
+                if (linkedApp == null)
+                {
+                    depots.Remove(depotInfo);
+                    continue;
+                }
                 DepotInfo linkedDepot;
                 await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
                 try

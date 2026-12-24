@@ -55,6 +55,12 @@
         public List<Language> Languages { get; init; }
         public bool? LowViolence { get; init; }
 
+        /// <summary>
+        /// Steam limits this depot to operating systems or languages, and none of the names it gives is known here.
+        /// The matching list is then empty, which on its own would mean "for everyone".
+        /// </summary>
+        public bool HasOnlyUnknownTargets { get; }
+
         public DepotInfo(KeyValue rootKey, uint appId)
         {
             DepotId = uint.Parse(rootKey.Name);
@@ -78,21 +84,22 @@
             DepotFromApp = rootKey["depotfromapp"].AsUnsignedIntNullable();
             DlcAppId = rootKey["dlcappid"].AsUnsignedIntNullable();
 
-            // Config Section
-            if (rootKey["config"]["oslist"] != KeyValue.Invalid)
-            {
-                SupportedOperatingSystems = rootKey["config"]["oslist"].Value
-                                                                       .Split(',')
-                                                                       .Select(e => OperatingSystem.FromValue(e))
-                                                                       .ToList();
-            }
+            // Config Section.  Steam adds systems and languages over time, so a name that isn't known is left out.
+            List<string> systemNames = rootKey["config"]["oslist"].SplitCommaDelimited();
+            SupportedOperatingSystems = systemNames.Select(e => OperatingSystem.TryFromValue(e, out OperatingSystem known) ? known : null)
+                                                   .Where(e => e != null)
+                                                   .ToList();
 
             Architecture.TryFromValue(rootKey["config"]["osarch"].ToLowerCaseString(), out var appType);
             Architecture = appType;
 
-            Languages = rootKey["config"]["language"].SplitCommaDelimited()
-                                                    .Select(e => Language.FromValue(e))
-                                                    .ToList();
+            List<string> languageNames = rootKey["config"]["language"].SplitCommaDelimited();
+            Languages = languageNames.Select(e => Language.TryFromValue(e, out Language known) ? known : null)
+                                     .Where(e => e != null)
+                                     .ToList();
+
+            HasOnlyUnknownTargets = (systemNames.Any() && SupportedOperatingSystems.Empty())
+                                    || (languageNames.Any() && Languages.Empty());
 
             if (rootKey["config"]["lowviolence"].Value is "1")
             {
@@ -113,6 +120,7 @@
             SupportedOperatingSystems = source.SupportedOperatingSystems.ToList();
             Architecture = source.Architecture;
             Languages = source.Languages.ToList();
+            HasOnlyUnknownTargets = source.HasOnlyUnknownTargets;
             LowViolence = source.LowViolence;
         }
 

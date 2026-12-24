@@ -42,7 +42,7 @@ namespace SteamPrefill.Test
             RestoreOrDelete(_keyPath, _keyFileExisted, _originalKeyContent);
         }
 
-        private static void RestoreOrDelete(string path, bool existed, string? content)
+        internal static void RestoreOrDelete(string path, bool existed, string? content)
         {
             if (existed && content != null)
             {

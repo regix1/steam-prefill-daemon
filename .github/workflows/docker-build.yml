@@ -15,6 +15,11 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: regix1/steam-prefill-daemon
 
+# Branch and version tag builds both move `latest`, so they run one at a time. Pull requests push nothing.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && github.run_id || 'docker-build' }}
+  queue: max
+
 jobs:
   build:
     runs-on: ${{ matrix.runner }}
