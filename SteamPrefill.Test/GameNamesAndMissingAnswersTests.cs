@@ -15,7 +15,6 @@ public sealed class GameNamesAndMissingAnswersTests
     private const string BracketedName = "[REDACTED]";
     private const string Generation = "generation-one";
     private const uint GameId = 4600;
-    private const uint OwnDepotId = GameId + 1;
     private const uint LinkedDepotId = GameId + 2;
     private const uint UnknownAppId = 4800;
 
