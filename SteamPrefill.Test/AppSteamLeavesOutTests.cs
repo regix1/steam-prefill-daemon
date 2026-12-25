@@ -330,6 +330,38 @@ public sealed class AppSteamLeavesOutTests
         }
     }
 
+    // Steam sends a count of 0 for an account without games.  Without a game and without that count it did not say which
+    // games the account has.
+    [Theory(Timeout = 60_000)]
+    [InlineData(null, false, "failed", "game-details-unavailable")]
+    [InlineData(5u, false, "failed", "game-details-unavailable")]
+    [InlineData(0u, false, "completed", null)]
+    [InlineData(1u, true, "completed", null)]
+    public async Task OwnedGamesAnswerWithoutGames_EndsTheRunByItsCount(uint? count, bool listsAGameNotPlayedLately, string state, string? reason)
+    {
+        var body = new CPlayer_GetOwnedGames_Response();
+        if (count != null)
+        {
+            body.game_count = count.Value;
+        }
+        if (listsAGameNotPlayedLately)
+        {
+            body.games.Add(new CPlayer_GetOwnedGames_Response.Game { appid = (int)ListedAppId });
+        }
+        using var harness = new ManagerHarness(steamCatalog: true,
+            requestOwnedGamesAsync: _ => Task.FromResult(PrefillCatalogAndMissingAppTests.CreateServiceMethodResponse(body)));
+        harness.Session._steamId = new SteamID(76561198000000000UL);
+
+        CommandRequest request = PrefillCatalogAndMissingAppTests.CreateRecentPrefillRequest(await harness.StatusAsync(), "[]");
+        CommandResponse accepted = await InvokeAsync(harness.Commands, request);
+        Assert.True(accepted.Success, accepted.Error);
+        await harness.Owner.WaitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        LancachePrefill.Common.RunSnapshot operation = harness.Owner.GetOperation(request.Id)!;
+        Assert.Equal(state, operation.State);
+        Assert.Equal(reason, operation.Reason);
+    }
+
     [Fact(Timeout = 30_000)]
     public async Task OwnedGamesRequestCallerCancels_StaysCanceled()
     {

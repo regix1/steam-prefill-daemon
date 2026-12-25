@@ -289,11 +289,18 @@ namespace SteamPrefill.Handlers
                             // Use larger buffer for more efficient reads (64KB instead of 4KB)
                             var buffer = new byte[65536];
                             // Don't save the data anywhere, so we don't have to waste time writing it to disk.
+                            long chunkBytes = 0;
                             int count;
                             while ((count = await responseStream.ReadAsync(buffer, linkedCts.Token)) != 0)
                             {
                                 Interlocked.Add(ref bytesDownloaded, count);
                                 run?.AddBytes(appId, count);
+                                chunkBytes += count;
+                            }
+                            // The compressed length is what the CDN sends.  A manifest may leave it out, and it is 0 then.
+                            if (request.CompressedLength > 0 && chunkBytes != request.CompressedLength)
+                            {
+                                throw new IOException("The chunk response did not match its expected length.");
                             }
                         }
                         Volatile.Write(ref consecutiveFailures, 0);

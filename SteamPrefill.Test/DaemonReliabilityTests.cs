@@ -928,9 +928,8 @@ public sealed class DaemonReliabilityTests
         Assert.True(await handler.DownloadQueuedChunksAsync(requests, new DownloadArguments { MaxConcurrentRequests = 2 }));
     }
 
-    // The read loop reads until the stream ends and checks no length, so a body that ends early would count as a
-    // download if the HTTP stack did not report it.  This pins that it does, for a Content-Length body and for a
-    // chunked body without its last chunk.
+    // This request has no expected length, so the read loop cannot tell that the body ended early.  This pins that the
+    // HTTP stack reports it, for a Content-Length body and for a chunked body without its last chunk.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

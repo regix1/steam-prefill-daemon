@@ -608,7 +608,10 @@ namespace SteamPrefill.Handlers
                 throw failure;
             }
 
-            if (response.Result != EResult.OK)
+            // For an account without games Steam sends a count of 0, so an answer with neither a game nor that count is no
+            // answer.
+            if (response.Result != EResult.OK
+                || (response.Body.games.Count == 0 && !(response.Body.ShouldSerializegame_count() && response.Body.game_count == 0)))
             {
                 var refusal = new SteamConnectionException(SteamFailure.GameDetailsUnavailable)
                 {

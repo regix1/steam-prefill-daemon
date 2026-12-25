@@ -1103,14 +1103,18 @@ public sealed class ConcurrentPrefillTests
         private int _requests;
         internal int Requests => Volatile.Read(ref _requests);
 
+        // How many bytes the answer to each request holds, given the request's number.  OneChunkManifest's chunk has 3.
+        internal Func<int, int> AnswerLength { get; set; } = _ => 3;
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (Interlocked.Increment(ref _requests) == 1)
+            int number = Interlocked.Increment(ref _requests);
+            if (number == 1)
             {
                 afterFirstRequest?.Invoke();
             }
             await Task.Delay(delay, cancellationToken);
-            return new HttpResponseMessage(status) { Content = new ByteArrayContent(new byte[3]) };
+            return new HttpResponseMessage(status) { Content = new ByteArrayContent(new byte[AnswerLength(number)]) };
         }
     }
 
