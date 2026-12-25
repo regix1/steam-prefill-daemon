@@ -203,7 +203,9 @@ public sealed class GameNamesAndMissingAnswersTests
                 Assert.Contains(await harness.Manager.GetAllAvailableAppsAsync(), app => app.AppId == appId);
                 break;
             case CatalogReader.Estimate:
-                Assert.Equal(appId, Assert.Single(await harness.Manager.GetSelectedAppsStatusAsync(requested.ToList())).AppId);
+                List<AppStatus> sizes = await harness.Manager.GetSelectedAppsStatusAsync(requested.ToList());
+                Assert.Equal(requested.Order(), sizes.Select(app => app.AppId).Order());
+                Assert.All(sizes, app => Assert.Equal(app.AppId == appId && !leftOutAreDlc ? null : "size-failed", app.UnavailableReasonCode));
                 break;
             case CatalogReader.CacheCheck:
                 CacheStatusResult check = await harness.Manager.CheckCacheStatusAsync(
@@ -211,11 +213,12 @@ public sealed class GameNamesAndMissingAnswersTests
                     appIds: requested.ToList(),
                     scope: requested.Select(id => new CacheAppScope { AppId = id, Authority = CacheAuthority.Empty }).ToList(),
                     version: 2);
-                Assert.Equal(CacheOutcome.Outdated, check.Apps.Single(app => app.AppId == appId).Outcome);
+                Assert.Equal(leftOutAreDlc ? CacheOutcome.Unknown : CacheOutcome.Outdated, check.Apps.Single(app => app.AppId == appId).Outcome);
                 break;
             default:
                 PrefillPage page = await PrefillAsync(harness, requested);
-                Assert.Equal(1, page.Operation.CompletedApps);
+                Assert.Equal(leftOutAreDlc ? 0 : 1, page.Operation.CompletedApps);
+                Assert.Equal(leftOutAreDlc ? 1 : leftOut.Length, page.Operation.FailedApps);
                 break;
         }
 
@@ -245,7 +248,7 @@ public sealed class GameNamesAndMissingAnswersTests
 
     private static string Text(uint id) => id.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-    private static async Task<PrefillPage> PrefillAsync(ManagerHarness harness, params uint[] appIds)
+    internal static async Task<PrefillPage> PrefillAsync(ManagerHarness harness, params uint[] appIds)
     {
         StatusData status = await harness.StatusAsync();
         CommandRequest request = harness.PrefillRequest(status, appIds[0]);

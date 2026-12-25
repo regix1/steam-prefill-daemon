@@ -197,14 +197,12 @@
                 var recentApps = new List<uint>();
                 if (prefillRecentlyPurchasedGames)
                 {
-                    recentApps = _steam3.LicenseManager.GetRecentlyPurchasedAppIds(30);
+                    recentApps = _steam3.LicenseManager.GetRecentlyPurchasedAppIds(14);
                     appIdsToDownload.AddRange(recentApps);
                 }
 
                 // AppIds can potentially be added twice when building out the full list of ids
                 distinctAppIds = appIdsToDownload.Distinct().ToList();
-                if (run != null && !run.Progress.Snapshot.SelectionResolved)
-                    run.Progress.ResolveSelection(distinctAppIds.Select(id => id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
 
                 // Report progress for metadata retrieval (can be slow for large libraries)
                 _progress.OnLog(LogLevel.Info, $"Loading metadata for {distinctAppIds.Count} apps...");
@@ -235,6 +233,9 @@
                     }
                 }
                 if (run != null) availableGames = distinctAppIds.Join(availableGames, id => id, app => app.AppId, (_, app) => app).ToList();
+                // Only the games, because an app without a result makes the run look as if it had stopped early.
+                if (run != null && !run.Progress.Snapshot.SelectionResolved)
+                    run.Progress.ResolveSelection(availableGames.Select(app => app.AppId.ToString(System.Globalization.CultureInfo.InvariantCulture)));
                 _progress.OnLog(LogLevel.Info, $"Starting prefill of {availableGames.Count} games");
             }
             finally { _preparation.Release(); }
@@ -335,6 +336,7 @@
             List<DepotInfo> filteredDepots;
             List<QueuedRequest> chunkDownloadQueue = null;
             List<DepotInfo> skippedDepots = null;
+            string unreadReason = null;
             var linkedDepotsResolved = false;
             // Dry-run and bootstrap never download, so force keeps their mode.
             var incrementalMode = downloadArgs.Force
@@ -343,16 +345,26 @@
                 : downloadArgs.Mode;
             try
             {
-                List<DepotInfo> depots;
-                await _appInfoHandler.AppDetailsLock.WaitAsync(cancellationToken);
-                try { depots = appInfo.Depots.ToList(); }
-                finally { _appInfoHandler.AppDetailsLock.Release(); }
+                (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(appInfo, cancellationToken);
 
                 // Filter depots based on specified language/OS/cpu architecture/etc
                 filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
                     downloadArgs,
                     depots,
                     cancellationToken);
+                if (unread || _appInfoHandler.HasUnreadDetails(appInfo, depots))
+                {
+                    unreadReason = new SteamConnectionException(SteamFailure.GameDetailsUnavailable).ErrorCode;
+                }
+                // A missing DLC costs only its own files.  An app without its own details has no depots.
+                if (unreadReason != null && filteredDepots.Empty())
+                {
+                    _prefillSummaryResult.FailedApps++;
+                    _progress.OnAppCompleted(
+                        new AppDownloadInfo { AppId = appInfo.AppId, Name = appInfo.Name, Reason = unreadReason },
+                        AppDownloadResult.Failed);
+                    return;
+                }
                 if (filteredDepots.Empty())
                 {
                     _ansiConsole.LogMarkupLine($"Starting {Cyan(appInfo)}  {LightYellow("No depots to download.  Current arguments filtered all depots")}");
@@ -364,7 +376,7 @@
 
                 var requiredDepotCount = filteredDepots.Count;
                 await _depotHandler.BuildLinkedDepotInfoAsync(filteredDepots, cancellationToken);
-                linkedDepotsResolved = filteredDepots.Count == requiredDepotCount;
+                linkedDepotsResolved = filteredDepots.Count == requiredDepotCount && unreadReason == null;
                 if (filteredDepots.Empty())
                 {
                     _ansiConsole.LogMarkupError($"Required linked depots for {Cyan(appInfo)} could not be resolved");
@@ -485,7 +497,8 @@
                 AppId = appInfo.AppId,
                 Name = appInfo.Name,
                 TotalBytes = (long)totalBytes.Bytes,
-                Depots = depotManifests
+                Depots = depotManifests,
+                Reason = unreadReason
             };
             _progress.OnAppStarted(appDownloadInfo);
 
@@ -690,16 +703,15 @@
                     var sizing = false;
                     try
                     {
-                        List<DepotInfo> depots;
-                        await _appInfoHandler.AppDetailsLock.WaitAsync(loopToken);
-                        try { depots = app.Depots.ToList(); }
-                        finally { _appInfoHandler.AppDetailsLock.Release(); }
+                        (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(app, loopToken);
 
                         _ansiConsole.LogMarkupVerbose($"Processing {Cyan(app.Name.EscapeMarkup())}: {depots.Count} depots");
                         var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
                             statusArguments,
                             depots,
                             loopToken);
+                        // Ends this app in the last arm below, as an app whose size could not be worked out.
+                        if (unread || _appInfoHandler.HasUnreadDetails(app, depots)) throw new UnknownAppException(app.AppId);
                         _ansiConsole.LogMarkupVerbose($"  Filtered to {filteredDepots.Count} depots");
 
                         // Check if game has no depots for the selected OS
@@ -1018,15 +1030,14 @@
 
                     try
                     {
-                        List<DepotInfo> depots;
-                        await _appInfoHandler.AppDetailsLock.WaitAsync(loopToken);
-                        try { depots = game.Depots.ToList(); }
-                        finally { _appInfoHandler.AppDetailsLock.Release(); }
+                        (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(game, loopToken);
 
                         var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
                             statusArguments,
                             depots,
                             loopToken);
+                        // Ends this app in the last arm below, as an app whose check failed.
+                        if (unread || _appInfoHandler.HasUnreadDetails(game, depots)) throw new UnknownAppException(app);
                         loopToken.ThrowIfCancellationRequested();
 
                         // Check if game has no depots for the selected OS

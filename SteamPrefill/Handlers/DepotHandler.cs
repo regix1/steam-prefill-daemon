@@ -184,8 +184,13 @@
                 AppInfo containingApp = await _appInfoHandler.FindAppAsync(
                     depot.ManifestRequestAppId,
                     cancellationToken);
-                if (containingApp == null || containingApp.IsInvalidApp)
+                if (containingApp == null)
                 {
+                    continue;
+                }
+                if (containingApp.IsInvalidApp)
+                {
+                    _ansiConsole?.LogMarkupVerbose($"Depot {depot.DepotId} is left out, because the details of app {containingApp.AppId} name no type");
                     continue;
                 }
 

@@ -1,7 +1,7 @@
 namespace SteamPrefill.Models.Exceptions
 {
     /// <summary>
-    /// Steam answered a details request completely and left this app out of the answer.
+    /// Steam answered a details request completely, and the answer left this app out or named it without its details.
     /// </summary>
     public sealed class UnknownAppException : Exception
     {
@@ -17,7 +17,7 @@ namespace SteamPrefill.Models.Exceptions
         {
         }
 
-        public UnknownAppException(uint appId) : base($"Steam does not know app {appId}.")
+        public UnknownAppException(uint appId) : base($"Steam sent no details for app {appId}.")
         {
         }
     }

@@ -150,7 +150,7 @@ public sealed class PrefillCatalogAndMissingAppTests
     [InlineData(MissingAppCase.CacheCheckSelectedGame)]
     [InlineData(MissingAppCase.LibraryOwnedGame)]
     [InlineData(MissingAppCase.PrefillUnownedGame)]
-    public async Task CompleteAnswerLeavingOutAnApp_SkipsThatAppInsteadOfFailingTheWholeRequest(MissingAppCase scenario)
+    public async Task CompleteAnswerLeavingOutAnApp_CostsOnlyThatApp(MissingAppCase scenario)
     {
         using var harness = new ManagerHarness(
             steamCatalog: true,
@@ -188,8 +188,15 @@ public sealed class PrefillCatalogAndMissingAppTests
             await harness.Owner.WaitAsync().WaitAsync(TimeSpan.FromSeconds(10));
 
             RunSnapshot operation = harness.Owner.GetOperation(request.Id)!;
+            // The game without its details, or with a DLC without them, fails on its own.  An app the account does not own is skipped.
+            (string state, int completed, int failed) = scenario switch
+            {
+                MissingAppCase.PrefillSelectedGame => ("failed", 1, 1),
+                MissingAppCase.PrefillOwnedDlc => ("failed", 0, 1),
+                _ => ("completed", 1, 0)
+            };
             Assert.True(
-                operation.State == "completed" && operation.CompletedApps == 1 && harness.Chunks.Requests == 1,
+                operation.State == state && operation.CompletedApps == completed && operation.FailedApps == failed && harness.Chunks.Requests == 1,
                 $"{scenario}: Steam returned a complete answer omitting {SecondaryAppId}, yet run ended state={operation.State}, reason={operation.Reason}, completed={operation.CompletedApps}, chunkRequests={harness.Chunks.Requests}");
             return;
         }

@@ -424,6 +424,8 @@ public sealed class AppSteamLeavesOutTests
         var callback = (SteamApps.PICSProductInfoCallback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SteamApps.PICSProductInfoCallback));
         typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.Apps))!
             .SetValue(callback, apps);
+        typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.UnknownApps))!
+            .SetValue(callback, new System.Collections.ObjectModel.ReadOnlyCollection<uint>(Array.Empty<uint>()));
         typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.Packages))!
             .SetValue(callback, packages);
         return callback;

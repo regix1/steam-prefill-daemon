@@ -43,10 +43,10 @@
             {
                 throw;
             }
-            catch
+            catch (Exception e)
             {
-                ansiConsole.LogMarkupLine(Red("An unexpected error occurred while retrieving most played games!  Popular games will be excluded from this prefill run."));
-                return new List<MostPlayedGame>();
+                ansiConsole.LogMarkupLine(Red("The most played games could not be read, so this prefill run ends without a download."));
+                throw new SteamConnectionException(SteamFailure.GameDetailsUnavailable, e);
             }
         }
     }

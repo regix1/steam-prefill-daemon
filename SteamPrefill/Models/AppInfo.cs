@@ -36,19 +36,16 @@ namespace SteamPrefill.Models
         public List<uint> DlcAppIds { get; } = new List<uint>();
 
         /// <summary>
+        /// Set with the DLC depots: true while the details of one of the DLC are missing, so <see cref="Depots"/> is not complete.
+        /// </summary>
+        public bool HasUnreadDlc { get; set; }
+
+        /// <summary>
         /// Includes this app's depots, as well as any depots from its "children" DLC apps
         /// </summary>
         public List<DepotInfo> Depots { get; } = new List<DepotInfo>();
 
         public string Name { get; set; }
-
-        /// <summary>
-        /// Lists Operating Systems supported by this app.  If there is no OS listed, then it is assumed Windows is supported by default
-        /// </summary>
-        public List<string> OSList { get; }
-
-        // Some games simply don't have any OSList at all, so this means that they should always be considered as supported.
-        public bool SupportsWindows => OSList.Empty() || OSList.Contains("windows");
 
         /// <summary>
         /// Specifies the type of app, can be "config", "tool", "game".  This seems to be up to the developer, and isn't 100% consistent.
@@ -67,8 +64,6 @@ namespace SteamPrefill.Models
 
             AppType.TryFromValue(rootKeyValue["common"]["type"].ToLowerCaseString(), out var appType);
             Type = appType;
-
-            OSList = rootKeyValue["common"]["oslist"].SplitCommaDelimited();
 
             SteamReleaseDate = rootKeyValue["common"]["steam_release_date"].AsDateTimeUtc();
             OriginalReleaseDate = rootKeyValue["common"]["original_release_date"].AsDateTimeUtc();
