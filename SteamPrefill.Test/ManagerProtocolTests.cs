@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Reflection;
+using System.Text.Json;
 using SteamKit2;
 using SteamPrefill.Api;
 using SteamPrefill.Handlers;
@@ -73,6 +75,33 @@ public sealed class ManagerProtocolTests
             finally { earlier.TrySetCanceled(); }
         }
         finally { Environment.SetEnvironmentVariable("PREFILL_MAX_REQUESTS", previous); }
+    }
+
+    [Theory(Timeout = 60_000)]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task StatusSaysWhetherASignInRuns(string command)
+    {
+        using var commands = new SocketCommandInterface(0);
+        Assert.False(await SaysASignInRunsAsync(commands));
+        // The sign-in waits for the one before it, which ends canceled, so no Steam connection starts.
+        var earlier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        FieldInfo loginTask = DaemonReliabilityTests.PrivateField(commands, "_loginTask");
+        loginTask.SetValue(commands, earlier.Task);
+        Task<CommandResponse> answer;
+        try
+        {
+            CommandRequest request = await SignInWhileARunDrainsTests.SignInRequestAsync(commands, command);
+            // The command for a saved login answers only once that sign-in ended.
+            answer = InvokeAsync(commands, request);
+
+            Assert.True(await SaysASignInRunsAsync(commands));
+        }
+        finally { earlier.TrySetCanceled(); }
+
+        await ((Task)loginTask.GetValue(commands)!).WaitAsync(TimeSpan.FromSeconds(10));
+        await answer.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(await SaysASignInRunsAsync(commands));
     }
 
     [Fact(Timeout = 60_000)]
@@ -169,6 +198,15 @@ public sealed class ManagerProtocolTests
         finally { IncrementalBaselineStore.DeleteDirectory = Directory.Delete; }
         Assert.True(Holds(harness, "g1"));
         Assert.Contains(logs, line => line.Contains("the config volume is read-only", StringComparison.Ordinal));
+    }
+
+    private static async Task<bool> SaysASignInRunsAsync(SocketCommandInterface commands)
+    {
+        CommandResponse answer = await InvokeAsync(commands, new CommandRequest { Id = "status", Type = "status" });
+        string json = JsonSerializer.Serialize(answer, DaemonSerializationContext.Default.CommandResponse);
+        using JsonDocument status = JsonDocument.Parse(json);
+        Assert.True(status.RootElement.GetProperty("data").TryGetProperty("isLoggingIn", out JsonElement value), json);
+        return value.GetBoolean();
     }
 
     private static CommandRequest GenerationRun(ManagerHarness harness, StatusData status, uint appId, string generation)

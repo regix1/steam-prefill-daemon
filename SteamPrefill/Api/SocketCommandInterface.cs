@@ -720,6 +720,7 @@ public sealed class SocketCommandInterface : IDisposable
                 Success = true,
                 Data = new StatusData
                 {
+                    IsLoggingIn = _isLoggingIn,
                     IsLoggedIn = ready,
                     IsInitialized = ready,
                     AuthExpiryUtc = ready ? _api?.AuthExpiryUtc : null,
