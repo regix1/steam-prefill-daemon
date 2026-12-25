@@ -538,7 +538,7 @@ namespace SteamPrefill.Api
         public string? Message { get; init; }
         public string? ErrorCode { get; init; }
         /// <summary>
-        /// Why the sign-in failed, when the saved login could not be read.  Null, and left out of the message, otherwise.
+        /// Why the sign-in failed, when the saved login could not be read or Steam takes no more tries for a while.  Null, and left out of the message, otherwise.
         /// </summary>
         public string? ReasonCode { get; init; }
     }

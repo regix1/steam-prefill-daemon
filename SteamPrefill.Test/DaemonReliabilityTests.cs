@@ -2591,6 +2591,40 @@ public sealed class DaemonReliabilityTests
         Assert.True(store.AccessTokenIsValid(), $"{logonResult} says nothing about the saved login, but it was erased");
     }
 
+    // Steam answers too many tries with one of two results, to the password or to the log-on after it. The refusal ends a
+    // sign-in that waits at its first question, so nothing here connects to Steam.
+    [Theory(Timeout = 60_000)]
+    [InlineData(EResult.RateLimitExceeded, false, "too-many-attempts")]
+    [InlineData(EResult.AccountLoginDeniedThrottle, false, "too-many-attempts")]
+    [InlineData(EResult.RateLimitExceeded, true, "too-many-attempts")]
+    [InlineData(EResult.AccountLoginDeniedThrottle, true, "too-many-attempts")]
+    [InlineData(EResult.InvalidPassword, false, null)]
+    public async Task RefusedSignIn_NamesTooManyAttemptsAsTheReason(EResult result, bool atLogon, string? reasonCode)
+    {
+        Exception? refusal = new SteamKit2.Authentication.AuthenticationException("refused", result);
+        if (atLogon)
+        {
+            using var session = new Steam3Session(new TestConsole(), new StaticAuthProvider("test", "test"));
+            refusal = await RunLoginWithLogonResultsAsync(session, disconnectAfterRefusal: false, result);
+            Assert.Equal(result, Assert.IsType<SteamKit2.Authentication.AuthenticationException>(refusal).Result);
+        }
+
+        JsonElement push = await SavedLoginFileTests.ReadSignInPushAsync(async commands =>
+        {
+            await InvokeAsync(commands, new CommandRequest { Id = "login", Type = "login" });
+            var auth = (SocketAuthProvider)PrivateField(commands, "_authProvider").GetValue(commands)!;
+            await ConcurrentPrefillTests.WaitUntilAsync(() => auth.CurrentChallengeId is not null);
+            var question = (TaskCompletionSource<EncryptedCredentialResponse>)PrivateField(auth, "_pendingCredential").GetValue(auth)!;
+            question.SetException(refusal!);
+            await ((Task)PrivateField(commands, "_loginTask").GetValue(commands)!).WaitAsync(TimeSpan.FromSeconds(20));
+        });
+
+        Assert.Equal(("awaiting-login", "Steam sign-in did not complete. Sign in again.", "login-failed", reasonCode),
+            (SavedLoginFileTests.Text(push, "state"), SavedLoginFileTests.Text(push, "message"),
+                SavedLoginFileTests.Text(push, "errorCode"), SavedLoginFileTests.Text(push, "reasonCode")));
+        Assert.Equal(reasonCode is not null, push.TryGetProperty("reasonCode", out _));
+    }
+
     [Fact]
     public async Task FiveRefusedLogons_ThrowRefusalAndPushLoginFailed()
     {

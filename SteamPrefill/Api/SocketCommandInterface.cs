@@ -266,7 +266,15 @@ public sealed class SocketCommandInterface : IDisposable
                             _signOutCode = SignOutCodeAfterUnfinishedSignIn(ex);
                             _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login",
                                 "Steam sign-in did not complete. Sign in again.", FailedSignInPushCode(ex),
-                                ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null);
+                                ex switch
+                                {
+                                    LoginFileUnreadableException => LoginFileUnreadableException.ReasonCode,
+                                    SteamKit2.Authentication.AuthenticationException
+                                    {
+                                        Result: EResult.RateLimitExceeded or EResult.AccountLoginDeniedThrottle
+                                    } => "too-many-attempts",
+                                    _ => null
+                                });
                         }
                         _isLoggingIn = false;
                     }
