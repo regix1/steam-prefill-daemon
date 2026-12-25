@@ -3,6 +3,7 @@ using System.Reflection;
 using SteamPrefill.Api;
 using SteamPrefill.Handlers;
 using SteamPrefill.Models;
+using SteamPrefill.Settings;
 using Xunit;
 using static SteamPrefill.Test.ConcurrentPrefillTests;
 
@@ -126,6 +127,45 @@ public sealed class UpdatedGameCheckedBesideAnotherLoadTests
             hold.Release.TrySetResult();
             if (library != null) await Record.ExceptionAsync(() => library.WaitAsync(StepBound));
         }
+    }
+
+    // The stored record of the last download only sizes an update, so a record that cannot be read leaves the update
+    // proven and without a size.  The record is a link to itself, which fails every open of it.  The manifest is sent
+    // between the check of the record and the sizing.  Version 1 reads the record only for the sizing.
+    [Theory(Timeout = 60_000)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    [InlineData(1, true)]
+    public async Task UpdateWhoseStoredRecordCannotBeRead_IsStillReportedAsOutdated(int version, bool refusedWhileSizing)
+    {
+        if (System.OperatingSystem.IsWindows()) return;
+
+        string record = string.Empty;
+        void RefuseRecord()
+        {
+            File.Delete(record);
+            File.CreateSymbolicLink(record, record);
+        }
+        using var harness = new ManagerHarness(manifestDownload: _ =>
+        {
+            RefuseRecord();
+            return Task.FromResult(OneChunkManifest());
+        });
+        uint depotId = harness.AddOutdatedGame(GameId, AppConfig.DefaultCacheGeneration);
+        string root = (string)DaemonReliabilityTests.PrivateField(harness.Baselines, "_root").GetValue(harness.Baselines)!;
+        record = Path.Combine(root, AppConfig.DefaultCacheGeneration, $"{depotId}.bin");
+        if (!refusedWhileSizing) RefuseRecord();
+
+        CacheStatusResult check = version == 2
+            ? await harness.CheckOutdatedAsync([GameId], DateTimeOffset.UtcNow.AddMinutes(1), AppConfig.DefaultCacheGeneration)
+            : await harness.Manager.CheckCacheStatusAsync([new CachedDepotInput { AppId = GameId, DepotId = depotId, ManifestId = 1 }], appIds: [GameId]);
+
+        Assert.Equal(refusedWhileSizing, harness.ManifestRequested.Task.IsCompleted);
+        AppCacheStatus app = Assert.Single(check.Apps);
+
+        // The answer of version 1 has no outcome.
+        Assert.Equal((version == 2 ? CacheOutcome.Outdated : null, null, false, 0L), (app.Outcome, app.Reason, app.IsUpToDate, app.DownloadSize));
+        Assert.Equal(depotId, Assert.Single(app.OutdatedDepots).DepotId);
     }
 
     // Compares the app ids of the handler's loaded apps.  The first lookup of the game by the chosen actor, made after

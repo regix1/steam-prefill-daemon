@@ -525,10 +525,10 @@ namespace SteamPrefill.Api
     /// </summary>
     public class AuthStateEvent : SocketEvent<AuthStateData>
     {
-        public AuthStateEvent(string state, string? message = null, string? errorCode = null)
+        public AuthStateEvent(string state, string? message = null, string? errorCode = null, string? reasonCode = null)
         {
             Type = "auth-state";
-            Data = new AuthStateData { State = state, Message = message, ErrorCode = errorCode };
+            Data = new AuthStateData { State = state, Message = message, ErrorCode = errorCode, ReasonCode = reasonCode };
         }
     }
 
@@ -537,6 +537,10 @@ namespace SteamPrefill.Api
         public string State { get; init; } = string.Empty;
         public string? Message { get; init; }
         public string? ErrorCode { get; init; }
+        /// <summary>
+        /// Why the sign-in failed, when the saved login could not be read.  Null, and left out of the message, otherwise.
+        /// </summary>
+        public string? ReasonCode { get; init; }
     }
 
     public enum SocketServerMode
@@ -553,6 +557,11 @@ namespace SteamPrefill.Handlers.Steam
         public HashSet<uint> OwnedPackageIds { get; } = new HashSet<uint>();
         public HashSet<uint> OwnedAppIds { get; } = new HashSet<uint>();
         public HashSet<uint> OwnedDepotIds { get; } = new HashSet<uint>();
+
+        /// <summary>
+        /// True when Steam sent no details for one of the account's packages, so the lists above can lack its apps.
+        /// </summary>
+        internal bool HasUnansweredPackages { get; set; }
 
         public override string ToString()
         {

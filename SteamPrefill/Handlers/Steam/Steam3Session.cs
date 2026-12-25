@@ -36,7 +36,8 @@ namespace SteamPrefill.Handlers.Steam
                 }
                 if (File.Exists(AppConfig.CachedCellIdPath))
                 {
-                    return uint.Parse(File.ReadAllText(AppConfig.CachedCellIdPath));
+                    if (uint.TryParse(File.ReadAllText(AppConfig.CachedCellIdPath), out uint cellId)) return cellId;
+                    _ansiConsole.LogMarkupLine($"The saved region is not a number, so Steam picks one: {AppConfig.CachedCellIdPath.EscapeMarkup()}");
                 }
                 return 0;
             }
@@ -54,7 +55,7 @@ namespace SteamPrefill.Handlers.Steam
         private readonly CallbackManager _callbackManager;
 
         private SteamUser.LogOnDetails _logonDetails;
-        private readonly IAnsiConsole _ansiConsole;
+        internal readonly IAnsiConsole _ansiConsole;
 
         private readonly UserAccountStore _userAccountStore;
         // The login LANCache Manager sent for this session, unless it is the one already saved here. It is saved once
@@ -248,7 +249,7 @@ namespace SteamPrefill.Handlers.Steam
         /// Sends a request on the account chain and limits it from when the chain sends it, so the time spent queued
         /// behind other account requests does not count against <paramref name="timeout"/>.  The limit is started
         /// inside the chain job and throws <see cref="TimeoutException"/> when it expires.  The chain itself still
-        /// holds the next account job until this request ends.
+        /// holds the next account job until this request ends, unless the caller cancels it.
         /// </summary>
         internal async Task<T> SendTimedAsync<T>(Func<Task<T>> request, TimeSpan timeout, CancellationToken cancellationToken)
         {
@@ -269,13 +270,13 @@ namespace SteamPrefill.Handlers.Steam
             }
         }
 
+        [SuppressMessage("AsyncUsage", "AsyncFixer05", Justification = "The first wait ends when the request is sent, the second when it is answered.")]
         private async Task<T> RunRequestAsync<T>(Task previous, Func<Task<T>> request, CancellationToken cancellationToken)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _pumpCts.Token);
             await previous.WaitAsync(linked.Token);
             linked.Token.ThrowIfCancellationRequested();
             var started = new TaskCompletionSource<Task<T>>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var timeout = new CancellationTokenSource();
             var dispatched = 0;
             using var registration = linked.Token.Register(() =>
             {
@@ -283,20 +284,23 @@ namespace SteamPrefill.Handlers.Steam
             });
             _requests.Enqueue(() =>
             {
-                if (Interlocked.CompareExchange(ref dispatched, 1, 0) != 0) return;
+                if (_pumpCts.IsCancellationRequested || Interlocked.CompareExchange(ref dispatched, 1, 0) != 0) return;
                 try
                 {
-                    linked.Token.ThrowIfCancellationRequested();
-                    var job = request();
-                    timeout.CancelAfter(_requestTimeout);
-                    started.TrySetResult(job);
+                    // The method can have returned to a caller that canceled, so this uses nothing it disposes.
+                    cancellationToken.ThrowIfCancellationRequested();
+                    started.TrySetResult(request());
                 }
                 catch (Exception exception) { started.TrySetException(exception); }
             });
-            // The caller may stop waiting, but the next account job cannot start until this one ends.
-            var pending = started.Task.Unwrap();
-            try { return await pending.WaitAsync(timeout.Token); }
-            catch (OperationCanceledException) when (timeout.IsCancellationRequested && !pending.IsCompleted)
+            // A caller that cancels gives its place to the next account job at once.  SteamKit hands a late answer to this
+            // request by its job number, and nobody takes it any more, so only its error is read here.
+            _ = started.Task.Unwrap().ContinueWith(late => { _ = late.Exception; },
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            // The limit counts from when the request was sent.
+            Task<T> pending = await started.Task.WaitAsync(cancellationToken);
+            try { return await pending.WaitAsync(_requestTimeout, cancellationToken); }
+            catch (TimeoutException) when (!pending.IsCompleted)
             {
                 InvalidateAuthentication(null);
                 _requestsUnavailable.TrySetResult();
@@ -360,7 +364,7 @@ namespace SteamPrefill.Handlers.Steam
 
             // Use secure authenticator if auth provider is available, otherwise use console
             IAuthenticator authenticator = _authProvider != null
-                ? new SecureSteamAuthenticator(_authProvider)
+                ? new SecureSteamAuthenticator(_authProvider, cancellationToken)
                 : new UserConsoleAuthenticator();
 
             // Begin authenticating via credentials
@@ -406,13 +410,14 @@ namespace SteamPrefill.Handlers.Steam
         private async Task ConfigureLoginDetailsAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var username = await _userAccountStore.GetUsernameAsync(_ansiConsole).WaitAsync(cancellationToken);
+            // The console prompts take no token, so the waits for them end here.
+            string username = await _userAccountStore.GetUsernameAsync(_ansiConsole, cancellationToken).WaitAsync(cancellationToken);
 
             _logonDetails = new SteamUser.LogOnDetails
             {
                 Username = username,
                 ShouldRememberPassword = true,
-                Password = _userAccountStore.AccessTokenIsValid() ? null : await _userAccountStore.GetPasswordAsync(_ansiConsole).WaitAsync(cancellationToken),
+                Password = _userAccountStore.AccessTokenIsValid() ? null : await _userAccountStore.GetPasswordAsync(_ansiConsole, cancellationToken).WaitAsync(cancellationToken),
                 LoginID = _userAccountStore.SessionId
             };
             _ansiConsole.LogMarkupLine($"Session LoginID set to: {_userAccountStore.SessionId} (0x{_userAccountStore.SessionId:X8})");
@@ -431,7 +436,7 @@ namespace SteamPrefill.Handlers.Steam
         [SuppressMessage("Naming", "VSTHRD200", Justification = "Retains the established method name.")]
         private async Task ConnectToSteam(CancellationToken cancellationToken = default)
         {
-            _ansiConsole.LogMarkupVerbose($"Connecting with CellId: {Magenta(CellId)}");
+            _ansiConsole.LogMarkupVerbose($"Connecting with CellId: {Magenta(_steamClient.Configuration.CellID)}");
             var timeoutAfter = DateTime.Now.AddSeconds(30);
 
             // Busy waiting until the client has a successful connection established

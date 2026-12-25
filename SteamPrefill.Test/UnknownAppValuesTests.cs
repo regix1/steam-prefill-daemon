@@ -1,6 +1,7 @@
 using System.Globalization;
 using Spectre.Console.Testing;
 using SteamKit2;
+using SteamPrefill.Api;
 using SteamPrefill.Handlers;
 using SteamPrefill.Handlers.Steam;
 using SteamPrefill.Models;
@@ -81,6 +82,43 @@ public sealed class UnknownAppValuesTests
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
+    // Steam names the app that lends the depot as unknown, so nothing says how large that depot is.
+    [Theory(Timeout = 60_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GameWithADepotOfAnUnknownApp_ShowsTheSizeOfItsOtherDepotsOrNone(bool hasAnotherDepot)
+    {
+        const uint unknownApp = 9300;
+        using var harness = new ConcurrentPrefillTests.ManagerHarness(steamCatalog: true,
+            manifestDownload: _ => Task.FromResult(ConcurrentPrefillTests.OneChunkManifest()));
+        KeyValue game = BuildGameKeyValues("Normal Game", 9206, osList: "windows", language: "english");
+        if (!hasAnotherDepot)
+        {
+            game["depots"].Children.Clear();
+        }
+        game["depots"].Children.Add(new KeyValue($"{unknownApp + 1}") { Children = { new KeyValue("depotfromapp", $"{unknownApp}") } });
+        harness.Pics!.AddApp(NormalAppId, game);
+        harness.Session.LicenseManager._userLicenses.OwnedAppIds.Add(unknownApp);
+        foreach (string field in new[] { "_requestProductsAsync", "_requestHashesAsync" })
+        {
+            DaemonReliabilityTests.PrivateField(harness.Catalog, field).SetValue(harness.Catalog, async (List<SteamApps.PICSRequest> requests) =>
+            {
+                AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet answer = await harness.Pics.ProductsAsync(requests);
+                typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.UnknownApps))!
+                    .SetValue(answer.Results!.Single(), new System.Collections.ObjectModel.ReadOnlyCollection<uint>(
+                        requests.Select(request => request.ID).Where(id => id == unknownApp).ToArray()));
+                return answer;
+            });
+        }
+
+        AppStatus size = Assert.Single(await harness.Manager.GetSelectedAppsStatusAsync([NormalAppId]));
+        AppCacheStatus check = Assert.Single((await harness.Manager.CheckCacheStatusAsync([], appIds: [NormalAppId],
+            scope: [new CacheAppScope { AppId = NormalAppId, Authority = CacheAuthority.Empty }], version: 2)).Apps);
+
+        Assert.Equal(hasAnotherDepot ? (3L, null, false) : (0L, "size-failed", false), (size.DownloadSize, size.UnavailableReasonCode, size.IsUnsupportedOs));
+        Assert.Equal(hasAnotherDepot ? (CacheOutcome.Outdated, null) : (CacheOutcome.Unknown, (CacheReason?)CacheReason.InspectionFailed), (check.Outcome, check.Reason));
+    }
+
     private static async Task CheckDepotCaseAsync(
         Steam3Session session,
         ConcurrentPrefillTests.PicsCatalog catalog,
@@ -101,14 +139,14 @@ public sealed class UnknownAppValuesTests
 
         var depotFilter = new DepotHandler(console, session, handler, null);
         AppInfo loaded = await handler.GetAppInfoAsync(appId);
-        List<DepotInfo> filtered = await depotFilter.FilterDepotsToDownloadAsync(args, loaded.Depots);
+        (List<DepotInfo> filtered, _) = await depotFilter.FilterDepotsToDownloadAsync(args, loaded.Depots);
         if ((filtered.Count == 1) != expectIncluded)
         {
             failures.Add($"App {appId} ({label}): expected depot count {(expectIncluded ? 1 : 0)}, got {filtered.Count}.");
         }
 
         List<DepotInfo> copiedDepots = loaded.Depots.Select(depot => new DepotInfo(depot)).ToList();
-        List<DepotInfo> filteredCopied = await depotFilter.FilterDepotsToDownloadAsync(args, copiedDepots);
+        (List<DepotInfo> filteredCopied, _) = await depotFilter.FilterDepotsToDownloadAsync(args, copiedDepots);
         if ((filteredCopied.Count == 1) != expectIncluded)
         {
             failures.Add($"App {appId} ({label}, copied depot): expected depot count {(expectIncluded ? 1 : 0)}, got {filteredCopied.Count}.");

@@ -460,6 +460,8 @@ public sealed class AppSteamLeavesOutTests
             .SetValue(callback, new System.Collections.ObjectModel.ReadOnlyCollection<uint>(Array.Empty<uint>()));
         typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.Packages))!
             .SetValue(callback, packages);
+        typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.UnknownPackages))!
+            .SetValue(callback, new System.Collections.ObjectModel.ReadOnlyCollection<uint>(Array.Empty<uint>()));
         return callback;
     }
 

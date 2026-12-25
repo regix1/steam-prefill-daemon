@@ -28,9 +28,10 @@ namespace SteamPrefill.Handlers
                 {
                     manifest = Manifest.LoadFromFile(path);
                 }
-                catch (Exception exception) when (exception is IOException or ProtoException)
+                catch (Exception damaged) when (damaged is ProtoException or EndOfStreamException or OverflowException)
                 {
-                    // A partial or damaged baseline must never prevent a safe full-prefill fallback.
+                    // A partial or damaged baseline must never prevent a safe full-prefill fallback. A read that
+                    // failed says nothing about the content, so it goes up and the file stays.
                     File.Delete(path);
                     return null;
                 }

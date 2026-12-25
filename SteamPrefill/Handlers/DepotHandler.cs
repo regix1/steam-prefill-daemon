@@ -10,36 +10,59 @@
         /// KeyValue store of DepotId/ManifestId, that keeps a history of which manifest version(s) have been downloaded for each depot id.
         /// If a manifest version is found for a specific depot, than that depot can be considered as previously downloaded.
         /// </summary>
-        private Dictionary<uint, HashSet<ulong>> _downloadedDepots = new Dictionary<uint, HashSet<ulong>>();
+        private Dictionary<uint, HashSet<ulong>> _downloadedDepots;
         private readonly object _commit = new();
         private readonly string _successPath;
         private readonly Action<string, string> _replace;
         private readonly IncrementalBaselineStore _baselineStore;
         private readonly ConcurrentDictionary<(uint DepotId, ulong ManifestId), Manifest> _pendingBaselines = new();
-        private IAnsiConsole _ansiConsole;
+        private readonly IAnsiConsole _ansiConsole;
 
         public DepotHandler(IAnsiConsole ansiConsole, Steam3Session steam3Session, AppInfoHandler appInfoHandler, CdnPool cdnPool)
-            : this(steam3Session, appInfoHandler, new ManifestHandler(ansiConsole, cdnPool, steam3Session))
+            : this(steam3Session, appInfoHandler, new ManifestHandler(ansiConsole, cdnPool, steam3Session), ansiConsole: ansiConsole)
         {
-            _ansiConsole = ansiConsole;
         }
 
         internal DepotHandler(Steam3Session steam3Session, AppInfoHandler appInfoHandler, ManifestHandler manifestHandler,
             string successPath = null, Action<string, string> replace = null,
-            IncrementalBaselineStore baselineStore = null)
+            IncrementalBaselineStore baselineStore = null, IAnsiConsole ansiConsole = null)
         {
+            _ansiConsole = ansiConsole;
             _steam3Session = steam3Session;
             _appInfoHandler = appInfoHandler;
             _manifestHandler = manifestHandler;
             _successPath = successPath ?? AppConfig.SuccessfullyDownloadedDepotsPath;
             _replace = replace ?? ((source, destination) => File.Move(source, destination, true));
             _baselineStore = baselineStore ?? new IncrementalBaselineStore();
+            _downloadedDepots = Read();
+        }
 
-            if (File.Exists(_successPath))
+        // Only a missing file means that nothing was downloaded. Any other error of the read is thrown, because an empty
+        // list would be saved over the one that could not be read.
+        private Dictionary<uint, HashSet<ulong>> Read()
+        {
+            string fileContents;
+            try
             {
-                var fileContents = File.ReadAllText(_successPath);
-                _downloadedDepots = JsonSerializer.Deserialize(fileContents, SerializationContext.Default.DictionaryUInt32HashSetUInt64);
+                fileContents = File.ReadAllText(_successPath);
             }
+            catch (Exception missing) when (missing is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return new Dictionary<uint, HashSet<ulong>>();
+            }
+
+            Dictionary<uint, HashSet<ulong>> downloaded = null;
+            try
+            {
+                downloaded = JsonSerializer.Deserialize(fileContents, SerializationContext.Default.DictionaryUInt32HashSetUInt64);
+            }
+            catch (JsonException)
+            {
+                // Logged below, like a file that holds only "null".
+            }
+            if (downloaded != null) return downloaded;
+            _ansiConsole?.LogMarkupLine($"The list of downloaded games is damaged and counts as empty: {_successPath.EscapeMarkup()}");
+            return new Dictionary<uint, HashSet<ulong>>();
         }
 
         internal bool MarkDownloadAsSuccessful(List<DepotInfo> depots, RunProgress progress, RunItemSnapshot item,
@@ -155,12 +178,17 @@
         /// <summary>
         /// Filters depots based on the language/operating system/cpu architecture specified in the DownloadArguments
         /// </summary>
-        public async Task<List<DepotInfo>> FilterDepotsToDownloadAsync(
+        /// <returns>The depots to download, and those that would be among them if Steam had sent the details of the app that
+        /// lends them.  A depot of an app Steam does not know is skipped only when no other depot is left, because the
+        /// size of the others is still right.</returns>
+        public async Task<(List<DepotInfo> Depots, List<DepotInfo> SkippedDepots)> FilterDepotsToDownloadAsync(
             DownloadArguments downloadArgs,
             List<DepotInfo> allDepots,
             CancellationToken cancellationToken = default)
         {
             var filteredDepots = new List<DepotInfo>();
+            var skippedDepots = new List<DepotInfo>();
+            var depotsOfUnknownApps = new List<DepotInfo>();
 
             foreach (var depot in allDepots)
             {
@@ -184,11 +212,7 @@
                 AppInfo containingApp = await _appInfoHandler.FindAppAsync(
                     depot.ManifestRequestAppId,
                     cancellationToken);
-                if (containingApp == null)
-                {
-                    continue;
-                }
-                if (containingApp.IsInvalidApp)
+                if (containingApp is { IsInvalidApp: true })
                 {
                     _ansiConsole?.LogMarkupVerbose($"Depot {depot.DepotId} is left out, because the details of app {containingApp.AppId} name no type");
                     continue;
@@ -223,9 +247,18 @@
                 {
                     continue;
                 }
+                if (containingApp == null)
+                {
+                    (_appInfoHandler.IsUnread(depot.ManifestRequestAppId) ? skippedDepots : depotsOfUnknownApps).Add(depot);
+                    continue;
+                }
                 filteredDepots.Add(new DepotInfo(depot));
             }
-            return filteredDepots;
+            if (filteredDepots.Empty())
+            {
+                skippedDepots.AddRange(depotsOfUnknownApps);
+            }
+            return (filteredDepots, skippedDepots);
         }
 
         //TODO document how this works, and why its needed

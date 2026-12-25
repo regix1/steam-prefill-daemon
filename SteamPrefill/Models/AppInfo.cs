@@ -36,11 +36,6 @@ namespace SteamPrefill.Models
         public List<uint> DlcAppIds { get; } = new List<uint>();
 
         /// <summary>
-        /// Set with the DLC depots: true while the details of one of the DLC are missing, so <see cref="Depots"/> is not complete.
-        /// </summary>
-        public bool HasUnreadDlc { get; set; }
-
-        /// <summary>
         /// Includes this app's depots, as well as any depots from its "children" DLC apps
         /// </summary>
         public List<DepotInfo> Depots { get; } = new List<DepotInfo>();

@@ -176,6 +176,8 @@
             try
             {
                 var appIdsToDownload = appIds?.ToList() ?? (hasSpecificFilter ? new List<uint>() : LoadPreviouslySelectedApps());
+                // Before the presets below add theirs, because only these were picked.
+                _appInfoHandler.StartLoad(appIdsToDownload);
                 if (downloadAllOwnedGames)
                 {
                     appIdsToDownload.AddRange(_steam3.LicenseManager.AllOwnedAppIds);
@@ -228,8 +230,11 @@
                     _ansiConsole.LogMarkupVerbose("[bold yellow]Recently purchased games (last 2 weeks):[/]");
                     foreach (AppInfo app in availableGames.Where(e => recentApps.Contains(e.AppId)))
                     {
-                        DateTime purchaseDate = _steam3.LicenseManager.GetPurchaseDateForApp(app.AppId);
-                        _ansiConsole.LogMarkupVerbose($"  {Green(app.Name.EscapeMarkup()).PadRight(35)} - Purchased: {LightYellow(purchaseDate.ToLocalTime().ToString("yyyy-MM-dd"))}");
+                        // A license list that arrived since the dates were read can lack this game.
+                        if (_steam3.LicenseManager.GetPurchaseDateForApp(app.AppId) is DateTime purchaseDate)
+                        {
+                            _ansiConsole.LogMarkupVerbose($"  {Green(app.Name.EscapeMarkup()).PadRight(35)} - Purchased: {LightYellow(purchaseDate.ToLocalTime().ToString("yyyy-MM-dd"))}");
+                        }
                     }
                 }
                 if (run != null) availableGames = distinctAppIds.Join(availableGames, id => id, app => app.AppId, (_, app) => app).ToList();
@@ -348,7 +353,7 @@
                 (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(appInfo, cancellationToken);
 
                 // Filter depots based on specified language/OS/cpu architecture/etc
-                filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
+                (filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(
                     downloadArgs,
                     depots,
                     cancellationToken);
@@ -656,6 +661,7 @@
             {
                 // Force-refresh app metadata for these specific apps to ensure accurate size calculations
                 List<AppInfo> availableGames;
+                _appInfoHandler.StartLoad(appIds);
                 await StartFreshLoadAsync(appIds, cancellationToken);
                 try
                 {
@@ -706,12 +712,12 @@
                         (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(app, loopToken);
 
                         _ansiConsole.LogMarkupVerbose($"Processing {Cyan(app.Name.EscapeMarkup())}: {depots.Count} depots");
-                        var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
+                        (List<DepotInfo> filteredDepots, List<DepotInfo> unreadDepots) = await _depotHandler.FilterDepotsToDownloadAsync(
                             statusArguments,
                             depots,
                             loopToken);
                         // Ends this app in the last arm below, as an app whose size could not be worked out.
-                        if (unread || _appInfoHandler.HasUnreadDetails(app, depots)) throw new UnknownAppException(app.AppId);
+                        if (unread || unreadDepots.Any() || _appInfoHandler.HasUnreadDetails(app, depots)) throw new UnknownAppException(app.AppId);
                         _ansiConsole.LogMarkupVerbose($"  Filtered to {filteredDepots.Count} depots");
 
                         // Check if game has no depots for the selected OS
@@ -978,6 +984,7 @@
 
                 // Force-refresh app metadata for these specific apps to ensure accurate manifest info
                 List<AppInfo> availableGames;
+                _appInfoHandler.StartLoad(requestedAppIds);
                 await StartFreshLoadAsync(requestedAppIds, inspectionToken);
                 try
                 {
@@ -1032,12 +1039,12 @@
                     {
                         (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(game, loopToken);
 
-                        var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
+                        (List<DepotInfo> filteredDepots, List<DepotInfo> unreadDepots) = await _depotHandler.FilterDepotsToDownloadAsync(
                             statusArguments,
                             depots,
                             loopToken);
                         // Ends this app in the last arm below, as an app whose check failed.
-                        if (unread || _appInfoHandler.HasUnreadDetails(game, depots)) throw new UnknownAppException(app);
+                        if (unread || unreadDepots.Any() || _appInfoHandler.HasUnreadDetails(game, depots)) throw new UnknownAppException(app);
                         loopToken.ThrowIfCancellationRequested();
 
                         // Check if game has no depots for the selected OS
@@ -1136,8 +1143,18 @@
 
                         // Version 2 sizes an update only when every outdated depot has a baseline in the request's
                         // generation, and then counts only the chunks that baseline lacks: what an incremental run sends.
-                        var sizeUpdate = outdatedDepots.Count > 0 && (!versionTwo
-                            || outdatedDepots.All(depot => _depotHandler.HasBaseline(depot.DepotId, cacheGeneration)));
+                        bool sizeUpdate;
+                        try
+                        {
+                            sizeUpdate = outdatedDepots.Count > 0 && (!versionTwo
+                                || outdatedDepots.All(depot => _depotHandler.HasBaseline(depot.DepotId, cacheGeneration)));
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            // A baseline that cannot be read costs the size, and never the outcome stored above.
+                            LogUnsizedUpdate(game, ex);
+                            sizeUpdate = false;
+                        }
                         if (sizeUpdate)
                         {
                             // Sized in the loop below, once every app's outcome is proved, so a deadline during the sizing
@@ -1208,7 +1225,12 @@
                         catch (SteamConnectionException ex) when (versionTwo && ex.Failure == SteamFailure.GameDetailsUnavailable)
                         {
                             _ansiConsole.LogMarkupError($"Could not size the update for {game.Name.EscapeMarkup()} ({game.AppId}), Steam did not answer");
-                            FileLogger.LogException($"Could not size the update for {game.Name.EscapeMarkup()}", ex);
+                            LogUnsizedUpdate(game, ex);
+                        }
+                        // The sizing reads the baseline again, and version 1 for the first time.
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            LogUnsizedUpdate(game, ex);
                         }
 
                         loopToken.ThrowIfCancellationRequested();
@@ -1237,6 +1259,10 @@
             return BuildResult();
         }
 
+        // An update whose size cannot be worked out keeps its outcome, so only the log says why the size is missing.
+        private static void LogUnsizedUpdate(AppInfo game, Exception ex) =>
+            FileLogger.LogException($"Could not size the update for {game.Name.EscapeMarkup()}", ex);
+
         #endregion
 
         public async Task<List<AppInfo>> GetAllAvailableAppsAsync(
@@ -1249,6 +1275,8 @@
                 .Where(e => e.ReleaseState == ReleaseState.Unavailable || e.ReleaseState == ReleaseState.Disabled)
                 .Select(e => e.AppId)
                 .ToList();
+            // The list asks for every owned game, so nobody picked one of them.
+            _appInfoHandler.StartLoad([]);
             await StartFreshLoadAsync(hiddenAppIds, cancellationToken);
             try
             {

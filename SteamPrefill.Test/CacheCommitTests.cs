@@ -57,6 +57,33 @@ public sealed class CacheCommitTests
     }
 
     [Fact]
+    public void AFailedWriteAfterADamagedListKeepsTheFileAndTheNextWriteRepairsIt()
+    {
+        string directory = Directory.CreateTempSubdirectory("steam-damaged-commit-").FullName;
+        try
+        {
+            string path = Path.Combine(directory, "success.json");
+            File.WriteAllText(path, "null");
+            bool fail = true;
+            var depots = new List<DepotInfo> { new(new KeyValue("101"), 100) { ManifestId = 1 } };
+            var handler = new DepotHandler(null!, null!, null!, path, (source, destination) =>
+            {
+                if (fail) throw new IOException("Replacement failed.");
+                File.Move(source, destination, true);
+            });
+
+            Assert.Throws<IOException>(() => handler.MarkDownloadAsSuccessful(depots, null, null, "one"));
+            Assert.Equal("null", File.ReadAllText(path));
+            Assert.False(handler.AppIsUpToDate(depots));
+
+            fail = false;
+            Assert.True(handler.MarkDownloadAsSuccessful(depots, null, null, "one"));
+            Assert.True(new DepotHandler(null!, null!, null!, path).AppIsUpToDate(depots));
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
     public void ManagerSnapshotReplacesHistoricalHintsWithoutChangingOtherRuns()
     {
         var path = Path.Combine(Path.GetTempPath(), "steam-snapshot-" + Guid.NewGuid().ToString("N"));

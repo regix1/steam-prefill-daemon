@@ -29,12 +29,16 @@ namespace SteamPrefill.Models
 
         public static Manifest LoadFromFile(string filename)
         {
-            if (!File.Exists(filename))
+            FileStream stream;
+            try
+            {
+                stream = File.Open(filename, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            }
+            catch (Exception missing) when (missing is FileNotFoundException or DirectoryNotFoundException)
             {
                 return null;
             }
-            using var fs = File.Open(filename, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            return Serializer.Deserialize<Manifest>(fs);
+            using (stream) return Serializer.Deserialize<Manifest>(stream);
         }
 
         public void SaveToFile(string filename, Action<string, string> replace = null)

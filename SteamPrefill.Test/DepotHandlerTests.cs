@@ -52,7 +52,7 @@ namespace SteamPrefill.Test
                 new DepotInfo(new KeyValue("0"), 222) { DepotId = 777, ManifestId = 55 }
             };
 
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), depotList);
             // Since the user has no access to any depots, we should expect this result to be empty
             Assert.Empty(filteredDepots);
         }
@@ -66,7 +66,7 @@ namespace SteamPrefill.Test
                 new DepotInfo(new KeyValue("0"), 222) { DepotId = 123, ManifestId = 5555 }
             };
 
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), depotList);
             // Since the depot has no metadata, it should always be included
             Assert.Single(filteredDepots);
         }
@@ -86,7 +86,7 @@ namespace SteamPrefill.Test
             };
 
             var downloadArguments = new DownloadArguments { OperatingSystems = new List<OperatingSystem> { OperatingSystem.Windows } };
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(downloadArguments, depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(downloadArguments, depotList);
 
             // We are only interested in windows depots, so we should expect the depot to be filtered
             Assert.Empty(filteredDepots);
@@ -112,7 +112,7 @@ namespace SteamPrefill.Test
             {
                 OperatingSystems = downloadOS.Split(" ").Select(e => OperatingSystem.FromValue(e)).ToList()
             };
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(downloadArguments, depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(downloadArguments, depotList);
             Assert.Single(filteredDepots);
         }
 
@@ -126,7 +126,7 @@ namespace SteamPrefill.Test
                 new DepotInfo(new KeyValue("0"), 222) { DepotId = 123, ManifestId = 5555, Architecture = Architecture.x64 }
             };
 
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments { Architecture = Architecture.x86 }, depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments { Architecture = Architecture.x86 }, depotList);
             // We are only interested in 32 bit depots, so we should expect the depot to be filtered
             Assert.Empty(filteredDepots);
         }
@@ -140,7 +140,7 @@ namespace SteamPrefill.Test
                 new DepotInfo(new KeyValue("0"), 222) { DepotId = 123, ManifestId = 5555, Architecture = Architecture.x64 }
             };
 
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments { Architecture = Architecture.x64 }, depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments { Architecture = Architecture.x64 }, depotList);
             // Since we want 64 bit depots, then we should expect the depot to be included
             Assert.Single(filteredDepots);
         }
@@ -154,7 +154,7 @@ namespace SteamPrefill.Test
                 new DepotInfo(new KeyValue("0"), 222) { DepotId = 123, ManifestId = 5555, Languages = new List<Language> { Language.Spanish } }
             };
 
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments { Language = Language.English }, depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments { Language = Language.English }, depotList);
             // We are only interested in english depots, so we should expect the depot to be filtered
             Assert.Empty(filteredDepots);
         }
@@ -168,7 +168,7 @@ namespace SteamPrefill.Test
                 new DepotInfo(new KeyValue("0"), 222) { DepotId = 123, ManifestId = 5555, Languages = new List<Language> { Language.English } }
             };
 
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments { Language = Language.English }, depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments { Language = Language.English }, depotList);
             // Since we want english depots, then we should expect the depot to be included
             Assert.Single(filteredDepots);
         }
@@ -181,7 +181,7 @@ namespace SteamPrefill.Test
                 new DepotInfo(new KeyValue("0"), 222) { DepotId = 123, ManifestId = 5555, LowViolence = true }
             };
 
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), depotList);
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), depotList);
             // Low violence depots should be expected to be filtered.
             Assert.Empty(filteredDepots);
         }
@@ -419,7 +419,7 @@ namespace SteamPrefill.Test
             {
                 Children = { new KeyValue("dlcappid", "444") }
             };
-            var filteredDepots = await _depotHandler.FilterDepotsToDownloadAsync(
+            (List<DepotInfo> filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(
                 new DownloadArguments(),
                 new List<DepotInfo> { new DepotInfo(depotKey, 222) { ManifestId = 5555 } });
 
@@ -448,8 +448,63 @@ namespace SteamPrefill.Test
             var config = new KeyValue("config") { Children = { new KeyValue("oslist", "") } };
             var depot = new DepotInfo(new KeyValue("123") { Children = { config } }, 222) { ManifestId = 5555 };
 
-            Assert.Single(await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), new List<DepotInfo> { depot }));
+            Assert.Single((await _depotHandler.FilterDepotsToDownloadAsync(new DownloadArguments(), new List<DepotInfo> { depot })).Depots);
         }
+
+        // Steam sends no details for one lending app and names the other as unknown.
+        [Theory(Timeout = 30_000)]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task DepotOfAnAppWithoutDetails_IsSkippedOnlyWhenItWouldBeDownloaded(bool hasItsOwnDepot)
+        {
+            const uint silentApp = 700_000;
+            const uint unknownApp = 700_100;
+            const uint ownDepot = 700_200;
+            using Steam3Session session = LicenseManagerTests.CreateAuthenticatedSession();
+            var catalog = new ConcurrentPrefillTests.PicsCatalog(session);
+            catalog.AddGame(222);
+            foreach (uint id in new[] { silentApp, silentApp + 1, silentApp + 2, unknownApp, unknownApp + 1, ownDepot })
+            {
+                session.LicenseManager._userLicenses.OwnedAppIds.Add(id);
+            }
+            var apps = new AppInfoHandler(new TestConsole(), session, session.LicenseManager,
+                _ => Task.FromResult(AppSteamLeavesOutTests.CreateEmptyTokensCallback()),
+                async requests =>
+                {
+                    AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet answer = await catalog.ProductsAsync(requests);
+                    typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.UnknownApps))!
+                        .SetValue(answer.Results!.Single(), new System.Collections.ObjectModel.ReadOnlyCollection<uint>(
+                            requests.Select(request => request.ID).Where(id => id == unknownApp).ToArray()));
+                    return answer;
+                });
+            var filter = new DepotHandler(new TestConsole(), session, apps, null);
+            var depots = new List<DepotInfo>
+            {
+                LentDepot(silentApp + 1, silentApp, "windows"),
+                LentDepot(silentApp + 2, silentApp, "linux"),
+                LentDepot(unknownApp + 1, unknownApp, "windows")
+            };
+            if (hasItsOwnDepot)
+            {
+                depots.Add(new DepotInfo(new KeyValue($"{ownDepot}"), 222) { ManifestId = 5555 });
+            }
+
+            apps.StartLoad([]);
+            (List<DepotInfo> kept, List<DepotInfo> skipped) = await filter.FilterDepotsToDownloadAsync(
+                new DownloadArguments { OperatingSystems = new List<OperatingSystem> { OperatingSystem.Windows } }, depots);
+
+            Assert.Equal(hasItsOwnDepot ? new[] { ownDepot } : Array.Empty<uint>(), kept.Select(depot => depot.DepotId));
+            Assert.Equal(hasItsOwnDepot ? new[] { silentApp + 1 } : new[] { silentApp + 1, unknownApp + 1 }, skipped.Select(depot => depot.DepotId));
+        }
+
+        private static DepotInfo LentDepot(uint depotId, uint lendingApp, string system) => new(new KeyValue($"{depotId}")
+        {
+            Children =
+            {
+                new KeyValue("depotfromapp", $"{lendingApp}"),
+                new KeyValue("config") { Children = { new KeyValue("oslist", system) } }
+            }
+        }, 222);
 
         [Fact]
         public void ReleaseDateOutsideTheCalendar_ReadsAsNoDate()
@@ -468,6 +523,65 @@ namespace SteamPrefill.Test
             var app = new AppInfo(steam3, 222, new KeyValue { Children = { new KeyValue("common") { Children = { category } } } });
 
             Assert.Equal(new[] { Category.Mods }, app.Categories);
+        }
+
+        [Theory]
+        [InlineData("{\"101\":[1")]
+        [InlineData("null")]
+        [InlineData("")]
+        public void DamagedListOfDownloads_IsEmptyNamedOnceAndReplacedByAGoodOne(string content)
+        {
+            string directory = Directory.CreateTempSubdirectory("steam-damaged-list-").FullName;
+            try
+            {
+                string path = Path.Combine(directory, "success.json");
+                File.WriteAllText(path, content);
+                var console = new TestConsole();
+                console.Profile.Width = 1000;
+                var depots = new List<DepotInfo> { new DepotInfo(new KeyValue("101"), 100) { ManifestId = 1 } };
+
+                var handler = new DepotHandler(null!, null!, null!, path, ansiConsole: console);
+
+                Assert.False(handler.AppIsUpToDate(depots));
+                Assert.Single(console.Lines, line => line.Contains(path, StringComparison.Ordinal));
+                Assert.True(handler.MarkDownloadAsSuccessful(depots, null, null, "one"));
+                Assert.True(new DepotHandler(null!, null!, null!, path).AppIsUpToDate(depots));
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        [Fact]
+        public void MissingListOfDownloads_IsEmptyWithoutALogLine()
+        {
+            string directory = Directory.CreateTempSubdirectory("steam-missing-list-").FullName;
+            try
+            {
+                var console = new TestConsole();
+                var depots = new List<DepotInfo> { new DepotInfo(new KeyValue("101"), 100) { ManifestId = 1 } };
+                foreach (string path in new[] { Path.Combine(directory, "success.json"), Path.Combine(directory, "missing", "success.json") })
+                {
+                    Assert.False(new DepotHandler(null!, null!, null!, path, ansiConsole: console).AppIsUpToDate(depots));
+                }
+                Assert.Empty(console.Output);
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        // The folder is a link to itself, as in SavedLoginOutlivesRefusedReadsTests: every open below it is refused.
+        [Fact]
+        public void ListOfDownloadsInARefusedFolder_FailsWithTheReason()
+        {
+            if (System.OperatingSystem.IsWindows()) return;
+
+            string folder = Path.Combine(Path.GetTempPath(), "steam-refused-list-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateSymbolicLink(folder, folder);
+            try
+            {
+                IOException refused = Assert.ThrowsAny<IOException>(() => new DepotHandler(null!, null!, null!, Path.Combine(folder, "success.json")));
+                Assert.False(refused is FileNotFoundException or DirectoryNotFoundException);
+                Assert.Contains(folder, refused.Message, StringComparison.Ordinal);
+            }
+            finally { File.Delete(folder); }
         }
     }
 }

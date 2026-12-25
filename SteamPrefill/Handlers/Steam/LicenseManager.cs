@@ -15,6 +15,11 @@
 
         public List<uint> AllOwnedAppIds { get { lock (_sync) return _userLicenses.OwnedAppIds.ToList(); } }
 
+        /// <summary>
+        /// True while an app that seems not owned can belong to a package Steam sent no details for.
+        /// </summary>
+        internal bool HasUnansweredPackages { get { lock (_sync) return _userLicenses.HasUnansweredPackages; } }
+
         public LicenseManager(SteamApps steamAppsApi, Steam3Session session = null)
             : this(session, packageRequests =>
             {
@@ -79,11 +84,38 @@
             {
                 throw new SteamConnectionException(SteamFailure.GameDetailsUnavailable);
             }
-            var packageInfos = jobResult.Results.SelectMany(e => e.Packages)
-                                        .Select(e => e.Value)
-                                        .Select(e => new Package(e.KeyValues))
-                                        .OrderBy(e => e.Id)
-                                        .ToList();
+
+            List<PICSProductInfoCallback> answers = jobResult.Results.ToList();
+            List<PICSRequest> unanswered = FindUnanswered(packageRequests, answers);
+            if (unanswered.Any())
+            {
+                try
+                {
+                    AsyncJobMultiple<PICSProductInfoCallback>.ResultSet secondResult = await _session.SendTimedAsync(() => _requestProductsAsync(unanswered), SteamPrefill.Handlers.AppInfoHandler.MetadataRequestTimeout, _session.AuthLostToken);
+                    if (secondResult.Complete)
+                    {
+                        answers.AddRange(secondResult.Results);
+                    }
+                }
+                // The packages that came are enough to go on with, unless the sign-in is lost.
+                catch (Exception e) when (e is AsyncJobFailedException or TimeoutException ||
+                                          e is OperationCanceledException && !_session.AuthLostToken.IsCancellationRequested)
+                {
+                    FileLogger.LogException("Steam did not answer the second question for the packages it left out", e);
+                }
+                unanswered = FindUnanswered(unanswered, answers);
+            }
+            if (unanswered.Any())
+            {
+                licenses.HasUnansweredPackages = true;
+                _session._ansiConsole.LogMarkupLine($"Steam sent no details for these packages, so their games are missing: {string.Join(", ", unanswered.Select(e => e.ID).Distinct())}");
+            }
+
+            List<Package> packageInfos = answers.SelectMany(e => e.Packages.Values)
+                                                .Where(HasText)
+                                                .Select(e => new Package(e.KeyValues))
+                                                .OrderBy(e => e.Id)
+                                                .ToList();
 
             // Processing the results
             var licenseDateLookup = nonExpiredLicenses.GroupBy(e => e.PackageID)
@@ -124,6 +156,23 @@
         }
 
         /// <summary>
+        /// Finds the packages Steam left out of its answers.  A package it names as unknown, or refuses to describe without
+        /// a token, is answered, because a second question gets the same answer.
+        /// </summary>
+        private static List<PICSRequest> FindUnanswered(List<PICSRequest> asked, List<PICSProductInfoCallback> answers)
+        {
+            HashSet<uint> answered = answers.SelectMany(e => e.Packages.Values)
+                                            .Where(e => e.MissingToken || HasText(e))
+                                            .Select(e => e.ID)
+                                            .Concat(answers.SelectMany(e => e.UnknownPackages))
+                                            .ToHashSet();
+            return asked.Where(e => !answered.Contains(e.ID)).ToList();
+        }
+
+        // Steam can send a package without its text.  The text has the number of the package as its name.
+        private static bool HasText(PICSProductInfoCallback.PICSProductInfo package) => uint.TryParse(package.KeyValues.Name, out _);
+
+        /// <summary>
         /// Gets a list of AppIDs for packages that were purchased/activated within the specified duration.
         /// </summary>
         /// <param name="recentDays">How recent the apps should have been purchased.  Ex, 14 will include any games purchased in the last two weeks.</param>
@@ -138,9 +187,10 @@
                                          .ToList();
         }
 
-        public DateTime GetPurchaseDateForApp(uint appId)
+        /// <returns>Null for an app the newest license list gives no date for.</returns>
+        public DateTime? GetPurchaseDateForApp(uint appId)
         {
-            lock (_sync) return _appPurchaseTimeLookup[appId];
+            lock (_sync) return _appPurchaseTimeLookup.TryGetValue(appId, out DateTime purchased) ? purchased : null;
         }
     }
 

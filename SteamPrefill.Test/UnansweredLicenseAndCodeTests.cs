@@ -79,6 +79,67 @@ public sealed class UnansweredLicenseAndCodeTests
         }
     }
 
+    public enum SecondAnswer
+    {
+        WithoutThePackage,
+        CutOff,
+        None,
+        EndedBySteamKit,
+        JobFailed
+    }
+
+    // The first list is asked for once, so an account with a package that Steam never describes could not sign in again
+    // if that package ended the sign-in.
+    [Theory(Timeout = 30_000)]
+    [InlineData(SecondAnswer.WithoutThePackage)]
+    [InlineData(SecondAnswer.CutOff)]
+    [InlineData(SecondAnswer.None)]
+    [InlineData(SecondAnswer.EndedBySteamKit)]
+    [InlineData(SecondAnswer.JobFailed)]
+    public async Task PackageSteamNeverDescribes_CostsOnlyItsOwnGamesAndIsNamedInOneLogLine(SecondAnswer second)
+    {
+        string? previousLogFile = FileLogger.LogFilePath;
+        string logDirectory = Directory.CreateTempSubdirectory().FullName;
+        FileLogger.LogFilePath = Path.Combine(logDirectory, "app.log");
+        using Steam3Session session = LicenseManagerTests.CreateAuthenticatedSession();
+        try
+        {
+            ConcurrentPrefillTests.PicsCatalog catalog = LicenseManagerTests.CreateCatalogWithoutTheThirdPackage(session);
+            uint leftOut = LicenseManagerTests.ThreePackages[2];
+            int asked = 0;
+            DaemonReliabilityTests.PrivateField(session.LicenseManager, "_requestProductsAsync").SetValue(
+                session.LicenseManager,
+                new Func<List<SteamApps.PICSRequest>, Task<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet>>(requests =>
+                {
+                    if (Interlocked.Increment(ref asked) == 1)
+                    {
+                        return catalog.ProductsAsync(requests);
+                    }
+                    catalog.Complete = second != SecondAnswer.CutOff;
+                    return second switch
+                    {
+                        SecondAnswer.None => Task.FromException<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet>(new TimeoutException()),
+                        SecondAnswer.EndedBySteamKit => Task.FromCanceled<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet>(new CancellationToken(true)),
+                        SecondAnswer.JobFailed => Task.FromException<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet>(new AsyncJobFailedException()),
+                        _ => catalog.ProductsAsync(requests)
+                    };
+                }));
+
+            LicenseManagerTests.InvokeLicenseListCallback(session, LicenseManagerTests.CreateThreeLicenses());
+            await session.WaitForLicenseCallback(TimeSpan.FromSeconds(5));
+
+            string[] naming = File.ReadAllLines(FileLogger.LogFilePath).Where(line => line.Contains($"{leftOut}", StringComparison.Ordinal)).ToArray();
+            Assert.Equal(2, asked);
+            Assert.Equal(LicenseManagerTests.ThreePackages.Take(2).Select(LicenseManagerTests.AppOf), session.LicenseManager.AllOwnedAppIds.Order());
+            Assert.True(naming.Length == 1, $"{naming.Length} log lines name package {leftOut}, which Steam never described: {string.Join(" | ", naming)}");
+        }
+        finally
+        {
+            FileLogger.LogFilePath = previousLogFile;
+            Directory.Delete(logDirectory, true);
+        }
+    }
+
     [Fact(Timeout = 30_000)]
     public async Task UnansweredPhoneApprovalCodeSend_LogsAndTellsOrAsksAgain()
     {

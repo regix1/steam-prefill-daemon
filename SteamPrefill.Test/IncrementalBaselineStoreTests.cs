@@ -1,9 +1,12 @@
+using SteamPrefill.Api;
 using SteamPrefill.Handlers;
 using SteamPrefill.Models;
+using SteamPrefill.Settings;
 using Xunit;
 
 namespace SteamPrefill.Test;
 
+[Collection("SteamAccountFile")]
 public sealed class IncrementalBaselineStoreTests
 {
     [Fact]
@@ -147,6 +150,67 @@ public sealed class IncrementalBaselineStoreTests
             Assert.False(File.Exists(depotPath));
         }
         finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public void ABaselineCutShortOrOfAnotherDepotIsRemovedAndTreatedAsMissing()
+    {
+        string directory = TemporaryDirectory();
+        try
+        {
+            var store = new IncrementalBaselineStore(directory);
+            store.Commit(new[] { CreateManifest(100, 1, ("one", 10), ("two", 300)) }, "one");
+            string record = Path.Combine(directory, "one", "100.bin");
+            byte[] whole = File.ReadAllBytes(record);
+            List<byte[]> damaged = Enumerable.Range(0, whole.Length).Select(length => whole[..length]).ToList();
+            damaged.Add(Enumerable.Repeat((byte)0xFF, 32).ToArray());
+            store.Commit(new[] { CreateManifest(200, 1, ("other", 10)) }, "one");
+            damaged.Add(File.ReadAllBytes(Path.Combine(directory, "one", "200.bin")));
+
+            foreach (byte[] content in damaged)
+            {
+                File.WriteAllBytes(record, content);
+                Assert.Null(store.Get(100, "one"));
+                Assert.False(File.Exists(record), $"{Convert.ToHexString(content)} was kept");
+            }
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    // The record is a link to itself, as in SavedLoginOutlivesRefusedReadsTests: every open of it is refused.
+    [Fact(Timeout = 60_000)]
+    public async Task ABaselineThatCannotBeReadIsKeptAndCostsOnlyItsGameAsync()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var harness = new ConcurrentPrefillTests.ManagerHarness();
+        harness.ManifestReply.TrySetResult(ConcurrentPrefillTests.OneChunkManifest());
+        uint refusedDepot = harness.AddGame(4100).Depots[0].DepotId;
+        harness.AddGame(4200);
+        harness.Baselines.Commit(new[] { CreateManifest(refusedDepot, 1, ("old", 10)) }, AppConfig.DefaultCacheGeneration);
+        string root = (string)DaemonReliabilityTests.PrivateField(harness.Baselines, "_root").GetValue(harness.Baselines)!;
+        string record = Path.Combine(root, AppConfig.DefaultCacheGeneration, $"{refusedDepot}.bin");
+        File.Move(record, record + ".moved");
+        File.CreateSymbolicLink(record, record);
+
+        IOException refused = Assert.ThrowsAny<IOException>(() => harness.Baselines.Get(refusedDepot, AppConfig.DefaultCacheGeneration));
+        Assert.Contains(record, refused.Message, StringComparison.Ordinal);
+        Assert.Equal(record, new FileInfo(record).LinkTarget);
+
+        StatusData status = await harness.StatusAsync();
+        CommandRequest run = harness.PrefillRequest(status, 4100);
+        run.Parameters!["appIds"] = "[4100,4200]";
+        Assert.True((await ConcurrentPrefillTests.InvokeAsync(harness.Commands, run)).Success);
+        await harness.Owner.WaitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        var page = Assert.IsType<PrefillPage>((await ConcurrentPrefillTests.InvokeAsync(harness.Commands, new CommandRequest
+        {
+            Type = "get-operation",
+            Parameters = new() { ["operationId"] = run.Id, ["daemonInstanceId"] = status.DaemonInstanceId! }
+        })).Data);
+        Assert.Equal("4100 failed; 4200 completed",
+            string.Join("; ", page.Items.OrderBy(item => item.AppId, StringComparer.Ordinal).Select(item => $"{item.AppId} {item.Result}")));
+        Assert.Equal(record, new FileInfo(record).LinkTarget);
     }
 
     private static string TemporaryDirectory()

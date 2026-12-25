@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using LancachePrefill.Common;
 using Spectre.Console.Testing;
@@ -118,6 +119,26 @@ public sealed class AtomicCredentialAndCellIdWriteTests : IDisposable
         Assert.True(
             cellLeftover.Length == 0,
             $"temporary file left behind after saving cellId.txt: {string.Join(", ", cellLeftover)}");
+    }
+
+    [Theory(Timeout = 30_000)]
+    [InlineData("not a number")]
+    [InlineData("")]
+    public async Task ASavedRegionThatIsNotANumberCountsAsNoneAndIsNamedOnce(string saved)
+    {
+        await File.WriteAllTextAsync(_cellIdPath, saved);
+        var console = new TestConsole();
+        console.Profile.Width = 1000;
+
+        using var session = new Steam3Session(console);
+
+        var client = (SteamClient)DaemonReliabilityTests.PrivateField(session, "_steamClient").GetValue(session)!;
+        Assert.Equal(0u, client.Configuration.CellID);
+        // The connect line names the region too. The canceled token ends the call right after that line.
+        var connect = (Task)typeof(Steam3Session).GetMethod("ConnectToSteam", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(session, new object[] { new CancellationToken(true) })!;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connect);
+        Assert.Single(console.Lines, line => line.Contains(_cellIdPath, StringComparison.Ordinal));
     }
 
     private void CreateHardLink(string existingFile, string linkPath)

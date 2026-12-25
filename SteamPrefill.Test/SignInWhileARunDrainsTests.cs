@@ -41,7 +41,7 @@ public sealed class SignInWhileARunDrainsTests : IDisposable
         LogoutClearsStorageKeyTests.RestoreOrDelete(_keyPath, _keyFileExisted, _originalKeyContent);
     }
 
-    // A canceled run ends only when Steam answers the account request it already sent, so a new sign-in can arrive
+    // A canceled run ends only when the manifest download it already sent is answered, so a new sign-in can arrive
     // while the run still drains. Both commands that start a sign-in then have to say that a prefill is active.
     [Theory(Timeout = 60_000)]
     [InlineData("login", SteamAnswer.BeforeTheSignInIsLost)]
@@ -81,7 +81,7 @@ public sealed class SignInWhileARunDrainsTests : IDisposable
             Assert.True((await InvokeAsync(harness.Commands, harness.PrefillRequest(status, 4100))).Success);
             await codeAsked.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-            if (answer == SteamAnswer.BeforeTheSignInIsLost)
+            if (answer != SteamAnswer.BetweenTheLossAndTheNewSignIn)
             {
                 codeAnswer.TrySetResult(1);
                 await harness.ManifestRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));

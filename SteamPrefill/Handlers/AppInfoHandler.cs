@@ -28,11 +28,12 @@ namespace SteamPrefill.Handlers
         // estimate and cache check reads its apps again, and an app whose hash is unchanged is not downloaded again.
         private readonly ConcurrentDictionary<uint, (Uri Address, byte[] Zipped)> _downloadedDetails = new();
 
-        /// <summary>
-        /// The apps whose details the last load asked for and did not get, except those Steam calls unknown.  An app stays
-        /// here until its new details are in <see cref="LoadedAppInfos"/>, which holds its older ones, or nothing, until then.
-        /// </summary>
-        internal ConcurrentDictionary<uint, byte> UnreadAppIds { get; } = new();
+        // The load the running call belongs to.  Each run, estimate, cache check and game list starts one in its own method,
+        // so it lasts until that method returns and reaches every request it sends side by side.
+        private readonly AsyncLocal<AppDetailsLoad> _load = new();
+
+        // A call outside of those gets a load for itself.
+        private AppDetailsLoad Load => _load.Value ??= new AppDetailsLoad([]);
 
         /// <summary>
         /// A dictionary of all app metadata currently retrieved from Steam
@@ -143,6 +144,13 @@ namespace SteamPrefill.Handlers
         #region Loading Metadata
 
         /// <summary>
+        /// Gives the calling method a load of its own.  An async method that calls this through another async method would
+        /// lose the load when that one returns, so the method that asks the last question calls it itself.
+        /// </summary>
+        /// <param name="pickedAppIds">The apps a person picked, and none that only a preset added.</param>
+        internal void StartLoad(IEnumerable<uint> pickedAppIds) => _load.Value = new AppDetailsLoad(pickedAppIds);
+
+        /// <summary>
         /// Gets the latest app metadata from steam, for the specified apps, as well as their related DLC apps.
         /// </summary>
         public virtual async Task RetrieveAppMetadataAsync(
@@ -165,19 +173,16 @@ namespace SteamPrefill.Handlers
         /// </summary>
         public virtual async Task RefreshAppsAsync(List<uint> appIds, CancellationToken cancellationToken)
         {
-            var fresh = new Dictionary<uint, AppInfo>();
+            AppDetailsLoad load = Load;
             var asked = new HashSet<uint>();
             List<uint> toLoad = appIds.Where(e => _licenseManager.AccountHasAppAccess(e)).ToList();
             while (toLoad.Any())
             {
                 asked.UnionWith(toLoad);
-                foreach (KeyValuePair<uint, AppInfo> entry in await BulkLoadAppInfoAsync(toLoad, cancellationToken, refresh: true))
-                {
-                    fresh[entry.Key] = entry.Value;
-                }
+                await BulkLoadAppInfoAsync(toLoad, cancellationToken, refresh: true);
 
                 // A DLC depot, and a linked depot, which has no manifest of its own, take their manifest from another app.
-                toLoad = fresh.Values.SelectMany(e => e.DlcAppIds.Concat(e.Depots.Where(depot => depot.ManifestId == null)
+                toLoad = load.Apps.Values.SelectMany(e => e.DlcAppIds.Concat(e.Depots.Where(depot => depot.ManifestId == null)
                                                                                  .Select(depot => depot.DepotFromApp.Value)))
                                      .Where(e => !asked.Contains(e))
                                      .Distinct()
@@ -187,23 +192,22 @@ namespace SteamPrefill.Handlers
             await AppDetailsLock.WaitAsync(cancellationToken);
             try
             {
-                foreach (AppInfo app in fresh.Values.Where(e => e.Type == AppType.Game))
+                foreach (AppInfo app in load.Apps.Values.Where(e => e.Type == AppType.Game))
                 {
-                    MergeDlcDepots(app, fresh, cancellationToken);
+                    MergeDlcDepots(app, cancellationToken);
                 }
             }
             finally { AppDetailsLock.Release(); }
 
-            foreach (var app in fresh.Values)
+            foreach (AppInfo app in load.Apps.Values)
             {
                 LoadedAppInfos[app.AppId] = app;
-                UnreadAppIds.TryRemove(app.AppId, out _);
             }
         }
 
-        /// <returns>The apps Steam answered for.  With refresh set, every requested app is fetched, also one already
-        /// loaded or not owned, and the answers are returned without being stored.</returns>
-        private async Task<Dictionary<uint, AppInfo>> BulkLoadAppInfoAsync(List<uint> appIds, CancellationToken cancellationToken, bool refresh = false)
+        /// <param name="refresh">True fetches every requested app, also one already loaded or not owned, and leaves the
+        /// copies in <see cref="LoadedAppInfos"/> as they are.</param>
+        private async Task BulkLoadAppInfoAsync(List<uint> appIds, CancellationToken cancellationToken, bool refresh = false)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var initialAppIdLoadTimer = Stopwatch.StartNew();
@@ -212,39 +216,35 @@ namespace SteamPrefill.Handlers
                                                 .Distinct()
                                                 .ToList();
 
-            var answered = new Dictionary<uint, AppInfo>();
+            AppDetailsLoad load = Load;
             // Steam answers for this many apps at once, so all but the largest libraries load in one batch.
             foreach (uint[] batch in filteredAppIds.Chunk(1_500))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                foreach (KeyValuePair<uint, AppInfo> entry in await AppInfoRequestAsync(batch.ToList(), cancellationToken, store: !refresh))
-                {
-                    answered[entry.Key] = entry.Value;
-                }
+                await AppInfoRequestAsync(batch.ToList(), cancellationToken, store: !refresh);
             }
 
-            _ansiConsole.LogMarkupVerbose($"Loaded metadata for {Magenta(answered.Count)} of {Magenta(filteredAppIds.Count)} apps", initialAppIdLoadTimer);
-            return answered;
+            _ansiConsole.LogMarkupVerbose($"Loaded metadata for {Magenta(filteredAppIds.Count(load.Apps.ContainsKey))} of {Magenta(filteredAppIds.Count)} apps", initialAppIdLoadTimer);
         }
 
         /// <summary>
         /// Retrieves the latest AppInfo for multiple apps at the same time.  One large request containing multiple apps is significantly faster
         /// than multiple individual requests, as it seems that there is a minimum threshold for how quickly steam will return results.
+        /// The answers and the apps left out of them go into the caller's load, which another caller's InvalidateApps does not touch.
         /// </summary>
         /// <param name="appIdsToLoad">The list of App Ids to retrieve info for</param>
-        /// <param name="store">False returns the answers without putting them in <see cref="LoadedAppInfos"/>.</param>
-        /// <returns>The apps Steam answered for, as stored when store is set, so a caller can read them after another caller's InvalidateApps.</returns>
-        private async Task<Dictionary<uint, AppInfo>> AppInfoRequestAsync(
+        /// <param name="store">True also puts the answers in <see cref="LoadedAppInfos"/>.</param>
+        private async Task AppInfoRequestAsync(
             List<uint> appIdsToLoad,
             CancellationToken cancellationToken,
             bool store = true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var stored = new Dictionary<uint, AppInfo>();
             if (appIdsToLoad.Empty())
             {
-                return stored;
+                return;
             }
+            AppDetailsLoad load = Load;
 
             // A dropped Steam connection leaves these PICS jobs pending forever, so each is bounded the
             // same way the manifest request code is.  One catch covers them all, because the downloads
@@ -314,7 +314,7 @@ namespace SteamPrefill.Handlers
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 _steam3Session.WhileAuthenticated(
-                    () => stored[appId] = store
+                    () => load.Apps[appId] = store
                         ? LoadedAppInfos.GetOrAdd(appId, new AppInfo(_steam3Session, appId, text))
                         : new AppInfo(_steam3Session, appId, text),
                     cancellationToken);
@@ -324,16 +324,14 @@ namespace SteamPrefill.Handlers
             List<uint> unread = appIdsToLoad.Where(e => !details.ContainsKey(e) && !unknownAppIds.Contains(e)).ToList();
             foreach (uint appId in unread)
             {
-                UnreadAppIds[appId] = 0;
+                load.Unread[appId] = LoadedAppInfos.GetValueOrDefault(appId);
             }
-            // Answers that are not stored leave the older copy loaded, so the caller unmarks those apps when it replaces it.
-            foreach (uint appId in store ? appIdsToLoad.Except(unread) : unknownAppIds)
+            foreach (uint appId in appIdsToLoad.Except(unread))
             {
-                UnreadAppIds.TryRemove(appId, out _);
+                load.Unread.TryRemove(appId, out _);
             }
             _ansiConsole.LogMarkupVerbose($"App details: {appIdsToLoad.Count} asked for, {downloaded} read by hash, {details.Count - downloaded} sent in full, "
                                           + $"{unread.Count} without details, {unknownAppIds.Count} unknown to Steam, {known.Count(e => e.MissingToken)} refused a token");
-            return stored;
 
             async Task<IReadOnlyCollection<PICSProductInfoCallback>> RequestAsync(Func<List<PICSRequest>, Task<AsyncJobMultiple<PICSProductInfoCallback>.ResultSet>> request, List<PICSRequest> asked)
             {
@@ -410,14 +408,22 @@ namespace SteamPrefill.Handlers
         }
 
         /// <summary>
-        /// True when the load that returned the app did not get its details or those of one of its DLC, or when an app that
-        /// lends it an owned depot has none, so a download, size or cache answer built on them would leave files out.
+        /// True when the caller's load did not get the app's details or those of one of its DLC, or when an app that lends it
+        /// an owned depot has none, so a download, size or cache answer built on them would leave files out.
         /// </summary>
-        internal bool HasUnreadDetails(AppInfo app, List<DepotInfo> depots) =>
-            app.IsInvalidApp || app.HasUnreadDlc
-            || depots.Any(e => UnreadAppIds.ContainsKey(e.ManifestRequestAppId)
-                               && (e.ManifestId == null || !LoadedAppInfos.ContainsKey(e.ManifestRequestAppId))
-                               && _licenseManager.AccountHasDepotAccess(e.DepotId) && _licenseManager.AccountHasAppAccess(e.LicenseAppId));
+        internal bool HasUnreadDetails(AppInfo app, List<DepotInfo> depots)
+        {
+            AppDetailsLoad load = Load;
+            return app.IsInvalidApp || app.DlcAppIds.Any(load.Unread.ContainsKey)
+                   || depots.Any(e => load.Unread.TryGetValue(e.ManifestRequestAppId, out AppInfo older)
+                                      && (e.ManifestId == null || older == null)
+                                      && _licenseManager.AccountHasDepotAccess(e.DepotId) && _licenseManager.AccountHasAppAccess(e.LicenseAppId));
+        }
+
+        /// <summary>
+        /// True when the caller's load asked for the app and got no answer.  False for an app Steam names as unknown.
+        /// </summary>
+        internal bool IsUnread(uint appId) => Load.Unread.ContainsKey(appId);
 
         /// <summary>
         /// The app's depots, and whether some of them are missing or old because details are unread.  Both are read under one
@@ -443,48 +449,48 @@ namespace SteamPrefill.Handlers
         /// </summary>
         internal async Task FetchDlcAppInfoAsync(CancellationToken cancellationToken)
         {
+            AppDetailsLoad load = Load;
+            // Another load can have replaced a game this one read, and the copy this one goes on with needs its DLC too.
+            IEnumerable<AppInfo> FindApps() => LoadedAppInfos.Values.Union(load.Apps.Values);
             List<uint> idsToLoad;
             await AppDetailsLock.WaitAsync(cancellationToken);
             try
             {
-                var dlcAppIds = LoadedAppInfos.Values.SelectMany(e => e.DlcAppIds).ToList();
-                var manifestAppIds = LoadedAppInfos.Values.Where(e => e.Type == AppType.Game)
-                                                   .SelectMany(e => e.Depots)
-                                                   .Select(e => e.ManifestRequestAppId)
-                                                   .ToList();
+                List<uint> dlcAppIds = FindApps().SelectMany(e => e.DlcAppIds).ToList();
+                List<uint> manifestAppIds = FindApps().Where(e => e.Type == AppType.Game)
+                                                      .SelectMany(e => e.Depots)
+                                                      .Select(e => e.ManifestRequestAppId)
+                                                      .ToList();
                 idsToLoad = manifestAppIds.Union(dlcAppIds).ToList();
             }
             finally { AppDetailsLock.Release(); }
 
             // Sent outside the lock, so another caller's metadata requests take turns with these on the chain.
-            Dictionary<uint, AppInfo> loaded = await BulkLoadAppInfoAsync(idsToLoad, cancellationToken);
+            await BulkLoadAppInfoAsync(idsToLoad, cancellationToken);
 
             // Builds out the list of all depots for each game, including depots from all related DLCs
             // DLCs are stored as separate "apps", so their info comes back separately.
             await AppDetailsLock.WaitAsync(cancellationToken);
             try
             {
-                foreach (var app in LoadedAppInfos.Values.Where(e => e.Type == AppType.Game))
+                foreach (AppInfo app in FindApps().Where(e => e.Type == AppType.Game))
                 {
-                    MergeDlcDepots(app, loaded, cancellationToken);
+                    MergeDlcDepots(app, cancellationToken);
                 }
             }
             finally { AppDetailsLock.Release(); }
         }
 
         /// <summary>
-        /// Adds the depots of the game's DLC apps to the game's own depot list.  The caller holds AppDetailsLock, and
-        /// passes the apps its bulk load returned as loaded.  A DLC Steam left out of that answer is skipped, unless an
-        /// earlier load stored it.  An unread DLC is skipped also when an older copy of it is loaded.
+        /// Adds the depots of the game's DLC apps to the game's own depot list.  The caller holds AppDetailsLock.  A DLC
+        /// the caller's load could not read is skipped, also when an older copy of it is loaded.
         /// </summary>
-        private void MergeDlcDepots(AppInfo app, Dictionary<uint, AppInfo> loaded, CancellationToken cancellationToken)
+        private void MergeDlcDepots(AppInfo app, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            List<uint> unread = app.DlcAppIds.Where(e => UnreadAppIds.ContainsKey(e) && !loaded.ContainsKey(e)).ToList();
-            app.HasUnreadDlc = unread.Any();
-            foreach (uint dlcAppId in app.DlcAppIds.Except(unread))
+            foreach (uint dlcAppId in app.DlcAppIds.Where(e => !IsUnread(e)))
             {
-                AppInfo dlcApp = loaded.TryGetValue(dlcAppId, out AppInfo found) ? found : FindLoadedApp(dlcAppId);
+                AppInfo dlcApp = FindLoadedApp(dlcAppId);
                 if (dlcApp == null)
                 {
                     continue;
@@ -522,23 +528,24 @@ namespace SteamPrefill.Handlers
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            AppDetailsLoad load = Load;
             // One read, because another caller's InvalidateApps can remove the app between a check and an index.
-            if (LoadedAppInfos.TryGetValue(appId, out var loaded))
+            if (load.Apps.TryGetValue(appId, out AppInfo loaded) || LoadedAppInfos.TryGetValue(appId, out loaded))
             {
                 return loaded;
             }
 
             // A load that got no details for the app has asked for it already, and one request for each depot would
-            // spend what Steam still sends.
-            if (UnreadAppIds.ContainsKey(appId) && _licenseManager.AccountHasAppAccess(appId))
+            // spend what Steam still sends.  An older copy is missing above only when the cache was cleared since.
+            if (load.Unread.TryGetValue(appId, out AppInfo older) && _licenseManager.AccountHasAppAccess(appId))
             {
-                throw new UnknownAppException(appId);
+                return older ?? throw new UnknownAppException(appId);
             }
 
-            // Read from the request's own answer, as another caller's InvalidateApps can remove the app once it is
-            // stored.  An app Steam left out of its answer fails here after the one request.
-            Dictionary<uint, AppInfo> fetched = await AppInfoRequestAsync(new List<uint> { appId }, cancellationToken);
-            return fetched.TryGetValue(appId, out AppInfo app) ? app : throw new UnknownAppException(appId);
+            // Read from the load, as another caller's InvalidateApps can remove the app once it is stored.  An app Steam
+            // left out of its answer fails here after the one request.
+            await AppInfoRequestAsync(new List<uint> { appId }, cancellationToken);
+            return load.Apps.TryGetValue(appId, out AppInfo app) ? app : throw new UnknownAppException(appId);
         }
 
         /// <summary>
@@ -563,7 +570,7 @@ namespace SteamPrefill.Handlers
         /// </summary>
         private AppInfo FindLoadedApp(uint appId)
         {
-            if (LoadedAppInfos.TryGetValue(appId, out AppInfo app))
+            if (Load.Apps.TryGetValue(appId, out AppInfo app) || LoadedAppInfos.TryGetValue(appId, out app))
             {
                 return app;
             }
@@ -636,25 +643,27 @@ namespace SteamPrefill.Handlers
             List<uint> appIds,
             CancellationToken cancellationToken = default)
         {
+            AppDetailsLoad load = Load;
+            // Without one of its packages the account seems not to own the games of that package, so a picked game that seems
+            // not owned counts as not read.  A game that only a preset added is no sign of that, as most of them are not owned.
+            HashSet<uint> possiblyOwned = _licenseManager.HasUnansweredPackages
+                ? appIds.Where(e => load.PickedAppIds.Contains(e) && !_licenseManager.AccountHasAppAccess(e)).ToHashSet()
+                : [];
+
             //TODO maybe a call to retreive app metadata async here so that you don't need to remember to do it manually
             // The apps of others are asked for together, because each request waits for a silent details address by itself.
             await AppInfoRequestAsync(appIds.Where(e => !LoadedAppInfos.ContainsKey(e) && !_licenseManager.AccountHasAppAccess(e)).ToList(), cancellationToken);
 
             var appInfos = new List<AppInfo>();
-            var unread = new HashSet<uint>();
+            HashSet<uint> withoutDetails = appIds.Where(IsUnread).Concat(possiblyOwned).ToHashSet();
             HashSet<uint> dlcAppIds = LoadedAppInfos.Values.SelectMany(e => e.DlcAppIds).ToHashSet();
             foreach (uint appId in appIds)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                // Read once and before the app, because another load can store the app at any moment.
-                if (UnreadAppIds.ContainsKey(appId))
-                {
-                    unread.Add(appId);
-                }
                 AppInfo app = FindLoadedApp(appId);
                 // An app without details stays in the answer without a name, so a short list never passes for the whole
                 // library and a run ends that app as failed.  A DLC is left out, because its game stands for it.
-                if (app == null && unread.Contains(appId) && !dlcAppIds.Contains(appId))
+                if (app == null && withoutDetails.Contains(appId) && !dlcAppIds.Contains(appId))
                 {
                     app = new AppInfo(_steam3Session, appId, new KeyValue());
                 }
@@ -664,27 +673,50 @@ namespace SteamPrefill.Handlers
                 }
             }
 
-            ILookup<string, AppInfo> byReason = appInfos.ToLookup(e => LeftOutReason(e, unread));
+            ILookup<string, AppInfo> byReason = appInfos.ToLookup(e => LeftOutReason(e, possiblyOwned, withoutDetails));
             foreach (IGrouping<string, AppInfo> leftOut in byReason.Where(e => e.Key != null))
             {
                 _ansiConsole.LogMarkupVerbose($"Not listed as games, {leftOut.Key}: {string.Join(", ", leftOut.Select(e => e.AppId))}");
             }
             // An older copy of an app this load did not get keeps only its name, so no run downloads the old version.
-            return byReason[null].Select(e => unread.Contains(e.AppId) ? new AppInfo(_steam3Session, e.AppId, new KeyValue()) { Name = e.Name } : e)
+            return byReason[null].Select(e => withoutDetails.Contains(e.AppId) ? new AppInfo(_steam3Session, e.AppId, new KeyValue()) { Name = e.Name } : e)
                                  .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
                                  .ToList();
         }
 
         /// <returns>Why the app is not listed as a game, or null when it is listed.</returns>
-        private string LeftOutReason(AppInfo app, HashSet<uint> unread)
+        private string LeftOutReason(AppInfo app, HashSet<uint> possiblyOwned, HashSet<uint> withoutDetails)
         {
-            if (!_licenseManager.AccountHasAppAccess(app.AppId)) return "not owned";
+            if (!_licenseManager.AccountHasAppAccess(app.AppId) && !possiblyOwned.Contains(app.AppId)) return "not owned";
             // We'll filter out some specific non-game appids which would otherwise be included.
             if (Enum.IsDefined((ExcludedAppId)app.AppId)) return "excluded app";
-            if (app.IsInvalidApp) return unread.Contains(app.AppId) ? null : "no type";
+            if (app.IsInvalidApp) return withoutDetails.Contains(app.AppId) ? null : "no type";
             if (app.Type != AppType.Game && app.Type != AppType.Beta) return $"type {app.Type}";
             if (app.ReleaseState == ReleaseState.Unavailable || app.ReleaseState == ReleaseState.Disabled) return $"release state {app.ReleaseState}";
             return app.Categories.Contains(Category.Mods) || app.Categories.Contains(Category.ModsHL2) ? "mod" : null;
         }
+    }
+
+    /// <summary>
+    /// What Steam answered to one run, size estimate, cache check or game list.  Each judges its games by this alone, because
+    /// another one beside it can replace the same apps in <see cref="AppInfoHandler.LoadedAppInfos"/>, or fail to read them.
+    /// </summary>
+    internal sealed class AppDetailsLoad(IEnumerable<uint> pickedAppIds)
+    {
+        /// <summary>
+        /// The apps a person picked, and none that only a preset added.
+        /// </summary>
+        internal HashSet<uint> PickedAppIds { get; } = pickedAppIds.ToHashSet();
+
+        /// <summary>
+        /// The apps with the details Steam sent for them.
+        /// </summary>
+        internal ConcurrentDictionary<uint, AppInfo> Apps { get; } = new();
+
+        /// <summary>
+        /// The apps Steam sent no new details for, except those it calls unknown.  The value is the older copy that was
+        /// loaded then, or null.
+        /// </summary>
+        internal ConcurrentDictionary<uint, AppInfo> Unread { get; } = new();
     }
 }

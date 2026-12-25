@@ -206,7 +206,7 @@ public sealed class SocketCommandInterface : IDisposable
         }
     }
 
-    // Returns the refusal while an ended run still waits for its last account request, and null once the sign-in started.
+    // Returns the refusal while an ended run still waits for its last request, and null once the sign-in started.
     private CommandResponse? StartLogin(CommandRequest request, AutoLoginCredentials? sentLogin)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -265,7 +265,8 @@ public sealed class SocketCommandInterface : IDisposable
                         {
                             _signOutCode = SignOutCodeAfterUnfinishedSignIn(ex);
                             _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login",
-                                "Steam sign-in did not complete. Sign in again.", FailedSignInPushCode(ex));
+                                "Steam sign-in did not complete. Sign in again.", FailedSignInPushCode(ex),
+                                ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null);
                         }
                         _isLoggingIn = false;
                     }
@@ -1384,7 +1385,7 @@ public sealed class SocketCommandInterface : IDisposable
         }
     }
 
-    private async Task PublishStatusAsync(Task previous, string status, string message, string? errorCode = null)
+    private async Task PublishStatusAsync(Task previous, string status, string message, string? errorCode = null, string? reasonCode = null)
     {
         var generation = _loginGeneration;
         await Task.Yield();
@@ -1394,12 +1395,12 @@ public sealed class SocketCommandInterface : IDisposable
         {
             if (generation != _loginGeneration || (status == "logged-in") != _isLoggedIn) return;
         }
-        await BroadcastStatusAsync(status, message, errorCode);
+        await BroadcastStatusAsync(status, message, errorCode, reasonCode);
     }
 
-    private async Task BroadcastStatusAsync(string status, string message, string? errorCode = null)
+    private async Task BroadcastStatusAsync(string status, string message, string? errorCode = null, string? reasonCode = null)
     {
-        var statusEvent = new AuthStateEvent(status, message, errorCode);
+        var statusEvent = new AuthStateEvent(status, message, errorCode, reasonCode);
         await _socketServer.BroadcastAuthStateAsync(statusEvent);
     }
 

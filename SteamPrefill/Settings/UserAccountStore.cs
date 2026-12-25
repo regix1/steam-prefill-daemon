@@ -50,7 +50,7 @@ namespace SteamPrefill.Settings
         ///
         /// Will timeout after 30 seconds of no user activity.
         /// </summary>
-        public async Task<string> GetUsernameAsync(IAnsiConsole ansiConsole)
+        public async Task<string> GetUsernameAsync(IAnsiConsole ansiConsole, CancellationToken cancellationToken = default)
         {
             if (!string.IsNullOrEmpty(CurrentUsername) && AccessTokenIsValid())
             {
@@ -60,23 +60,23 @@ namespace SteamPrefill.Settings
             // Use auth provider if available (API/daemon mode)
             if (AuthProvider != null)
             {
-                CurrentUsername = await AuthProvider.GetUsernameAsync();
+                CurrentUsername = await AuthProvider.GetUsernameAsync(cancellationToken);
                 return CurrentUsername;
             }
 
-            CurrentUsername = await PromptForUsernameAsync(ansiConsole).WaitAsync(TimeSpan.FromSeconds(30));
+            CurrentUsername = await PromptForUsernameAsync(ansiConsole).WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
             return CurrentUsername;
         }
 
         /// <summary>
         /// Gets password using auth provider if available, otherwise uses console prompt
         /// </summary>
-        public async Task<string> GetPasswordAsync(IAnsiConsole ansiConsole)
+        public async Task<string> GetPasswordAsync(IAnsiConsole ansiConsole, CancellationToken cancellationToken = default)
         {
             // Use auth provider if available (API/daemon mode)
             if (AuthProvider != null)
             {
-                return await AuthProvider.GetPasswordAsync();
+                return await AuthProvider.GetPasswordAsync(cancellationToken);
             }
 
             // Fall back to console prompt
@@ -161,7 +161,7 @@ namespace SteamPrefill.Settings
             string fileContent;
             try
             {
-                fileContent = File.ReadAllText(AppConfig.AccountSettingsStorePath);
+                fileContent = ReadSavedLogin(() => File.ReadAllText(AppConfig.AccountSettingsStorePath));
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
@@ -179,7 +179,8 @@ namespace SteamPrefill.Settings
                 string decryptedBase64;
                 try
                 {
-                    decryptedBase64 = TokenStorageEncryption.Decrypt(fileContent);
+                    // Also reads the key file, which can be refused by itself.
+                    decryptedBase64 = ReadSavedLogin(() => TokenStorageEncryption.Decrypt(fileContent));
                 }
                 catch (Exception unreadable) when (unreadable is CryptographicException or FormatException)
                 {
@@ -205,7 +206,7 @@ namespace SteamPrefill.Settings
             else
             {
                 // Legacy unencrypted protobuf binary — deserialize directly
-                var fileBytes = File.ReadAllBytes(AppConfig.AccountSettingsStorePath);
+                byte[] fileBytes = ReadSavedLogin(() => File.ReadAllBytes(AppConfig.AccountSettingsStorePath));
                 using var memStream = new MemoryStream(fileBytes);
                 try
                 {
@@ -237,6 +238,21 @@ namespace SteamPrefill.Settings
             }
 
             return userAccountStore;
+        }
+
+        // Marks a refused read, so the failed sign-in can say that the saved login is there and could not be read.  A save
+        // fails with the same errors and stays unmarked.
+        private static T ReadSavedLogin<T>(Func<T> read)
+        {
+            try
+            {
+                return read();
+            }
+            catch (Exception refused) when (refused is (IOException or UnauthorizedAccessException)
+                                            and not (FileNotFoundException or DirectoryNotFoundException))
+            {
+                throw new LoginFileUnreadableException(refused);
+            }
         }
 
         public void Save()

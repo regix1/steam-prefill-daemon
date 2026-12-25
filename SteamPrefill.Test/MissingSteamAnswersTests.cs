@@ -42,11 +42,12 @@ public sealed class MissingSteamAnswersTests
         ulong? oldManifest = harness.Catalog.LoadedAppInfos[Game].Depots.Single().ManifestId;
         harness.Pics.AddGame(Game);
         harness.Pics.OmitAppId = Game;
+        harness.Catalog.StartLoad([]);
         await harness.Catalog.RefreshAppsAsync(new List<uint> { Game }, CancellationToken.None);
 
         harness.Pics.OmitAppId = null;
         harness.Pics.HoldWhenRequested(Dlc);
-        Task otherRefresh = harness.Catalog.RefreshAppsAsync(new List<uint> { Game, GameWithDlc }, CancellationToken.None);
+        Task otherRefresh = RefreshInAnotherLoadAsync(harness, Game, GameWithDlc);
         await harness.Pics.Held.Task;
         AppInfo listed = Assert.Single(await harness.Catalog.GetAvailableGamesByIdAsync(new List<uint> { Game }));
         harness.Pics.Release.TrySetResult();
@@ -55,6 +56,13 @@ public sealed class MissingSteamAnswersTests
         Assert.True(listed.Depots.All(depot => depot.ManifestId != oldManifest),
             $"Steam left the update of game {Game} out, and the list holds its old manifest {oldManifest}.");
         Assert.Equal("App 100010", listed.Name);
+    }
+
+    // The load that this method starts ends with it, so the caller goes on with its own.
+    private static async Task RefreshInAnotherLoadAsync(ManagerHarness harness, params uint[] games)
+    {
+        harness.Catalog.StartLoad([]);
+        await harness.Catalog.RefreshAppsAsync(games.ToList(), CancellationToken.None);
     }
 
     // A list of popular games also holds games the account does not own, and it waits for their details.
@@ -68,17 +76,18 @@ public sealed class MissingSteamAnswersTests
         ulong? oldManifest = null;
         if (olderVersionRead)
         {
-            await steam.Harness.Catalog.RefreshAppsAsync(new List<uint> { Game }, CancellationToken.None);
+            await RefreshInAnotherLoadAsync(steam.Harness, Game);
             oldManifest = steam.Harness.Catalog.LoadedAppInfos[Game].Depots.Single().ManifestId;
             steam.Harness.Pics!.AddGame(Game);
         }
         steam.Harness.Pics!.OmitAppId = Game;
+        steam.Harness.Catalog.StartLoad([]);
         await steam.Harness.Catalog.RefreshAppsAsync(new List<uint> { Game }, CancellationToken.None);
 
         steam.Harness.Pics.OmitAppId = null;
         Task<List<AppInfo>> list = steam.Harness.Catalog.GetAvailableGamesByIdAsync([Game, OtherGame]);
         await Task.WhenAny(steam.Held.Task, list);
-        await steam.Harness.Catalog.RefreshAppsAsync(new List<uint> { Game }, CancellationToken.None);
+        await RefreshInAnotherLoadAsync(steam.Harness, Game);
         bool listWaited = !list.IsCompleted;
         steam.Release.TrySetResult();
 

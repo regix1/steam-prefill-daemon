@@ -3,8 +3,10 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using LancachePrefill.Common;
 using Spectre.Console.Testing;
 using SteamKit2;
+using SteamPrefill.Api;
 using SteamPrefill.Handlers;
 using SteamPrefill.Handlers.Steam;
 using SteamPrefill.Models.Exceptions;
@@ -328,6 +330,145 @@ public sealed class LicenseManagerTests
 
         Assert.Equal(SteamFailure.AuthLost, error.Failure);
         Assert.Equal(1, requests);
+    }
+
+    // Steam leaves the package out, or sends its entry without a text, and such an entry has no number as its name.
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PackageSteamLeavesOutOnce_IsAskedForAgainByItselfAndItsGameIsOwned(bool entryWithoutText)
+    {
+        const ulong accessToken = 77;
+        using Steam3Session session = CreateAuthenticatedSession();
+        ConcurrentPrefillTests.PicsCatalog catalog = CreateCatalogWithoutTheThirdPackage(session);
+        if (entryWithoutText)
+        {
+            catalog.AddPackage(ThreePackages[2], new KeyValue());
+        }
+        var asked = new List<List<SteamApps.PICSRequest>>();
+        var manager = new LicenseManager(session, async requests =>
+        {
+            asked.Add(requests);
+            AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet answer = await catalog.ProductsAsync(requests);
+            catalog.AddPackage(ThreePackages[2], CreatePackageKeyValues(ThreePackages[2], AppOf(ThreePackages[2]), 1, false, null));
+            return answer;
+        });
+        SteamApps.LicenseListCallback.License[] licenses = CreateThreeLicenses();
+        typeof(SteamApps.LicenseListCallback.License).GetProperty(nameof(SteamApps.LicenseListCallback.License.AccessToken))!.SetValue(licenses[2], accessToken);
+
+        await manager.LoadPackageInfo(licenses, () => true);
+
+        Assert.Equal(2, asked.Count);
+        Assert.Equal(ThreePackages, asked[0].Select(request => request.ID));
+        SteamApps.PICSRequest again = Assert.Single(asked[1]);
+        Assert.Equal((ThreePackages[2], accessToken), (again.ID, again.AccessToken));
+        Assert.Equal(ThreePackages.Select(AppOf), manager.AllOwnedAppIds.Order());
+    }
+
+    // Steam says both by name, so it answered for the package and a second question would get the same answer.
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PackageSteamDoesNotKnowOrWantsATokenFor_IsNotAskedForAgain(bool wantsToken)
+    {
+        using Steam3Session session = CreateAuthenticatedSession();
+        ConcurrentPrefillTests.PicsCatalog catalog = CreateCatalogWithoutTheThirdPackage(session);
+        if (wantsToken)
+        {
+            catalog.AddPackage(ThreePackages[2], new KeyValue());
+        }
+        int asked = 0;
+        var manager = new LicenseManager(session, async requests =>
+        {
+            asked++;
+            AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet answer = await catalog.ProductsAsync(requests);
+            SteamApps.PICSProductInfoCallback callback = answer.Results!.Single();
+            if (wantsToken)
+            {
+                typeof(SteamApps.PICSProductInfoCallback.PICSProductInfo).GetProperty(nameof(SteamApps.PICSProductInfoCallback.PICSProductInfo.MissingToken))!
+                    .SetValue(callback.Packages[ThreePackages[2]], true);
+            }
+            else
+            {
+                typeof(SteamApps.PICSProductInfoCallback).GetProperty(nameof(SteamApps.PICSProductInfoCallback.UnknownPackages))!
+                    .SetValue(callback, new ReadOnlyCollection<uint>(new[] { ThreePackages[2] }));
+            }
+            return answer;
+        });
+
+        await manager.LoadPackageInfo(CreateThreeLicenses(), () => true);
+
+        Assert.Equal(1, asked);
+        Assert.Equal(ThreePackages.Take(2).Select(AppOf), manager.AllOwnedAppIds.Order());
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task SignInLostWhileTheMissingPackageIsAskedFor_EndsTheLoad()
+    {
+        using Steam3Session session = CreateAuthenticatedSession();
+        ConcurrentPrefillTests.PicsCatalog catalog = CreateCatalogWithoutTheThirdPackage(session);
+        var askedAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var never = new TaskCompletionSource<AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet>();
+        var manager = new LicenseManager(session, requests =>
+        {
+            if (requests.Count == ThreePackages.Length)
+            {
+                return catalog.ProductsAsync(requests);
+            }
+            askedAgain.TrySetResult();
+            return never.Task;
+        });
+
+        Task load = manager.LoadPackageInfo(CreateThreeLicenses(), () => true);
+        await askedAgain.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        session.Disconnect();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => load.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Empty(manager.AllOwnedAppIds);
+    }
+
+    // A newer license list replaces the dates while the run loads the details of the games it found by them.
+    [Fact(Timeout = 60_000)]
+    public async Task GameWithoutAPurchaseDate_IsStillPrefilled()
+    {
+        const uint game = 100_010;
+        using var harness = new ConcurrentPrefillTests.ManagerHarness(steamCatalog: true,
+            manifestDownload: _ => Task.FromResult(ConcurrentPrefillTests.OneChunkManifest()));
+        harness.Pics!.AddGame(game);
+        FieldInfo purchaseTimes = DaemonReliabilityTests.PrivateField(harness.Session.LicenseManager, "_appPurchaseTimeLookup");
+        purchaseTimes.SetValue(harness.Session.LicenseManager, new Dictionary<uint, DateTime> { [game] = DateTime.UtcNow });
+        harness.Pics.HoldWhenRequested(game);
+        CommandRequest request = harness.PrefillRequest(await harness.StatusAsync(), game);
+        request.Parameters!.Remove("appIds");
+        request.Parameters["recently_purchased"] = "true";
+
+        CommandResponse accepted = await ConcurrentPrefillTests.InvokeAsync(harness.Commands, request);
+        Assert.True(accepted.Success, accepted.Error);
+        await harness.Pics.Held.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        purchaseTimes.SetValue(harness.Session.LicenseManager, new Dictionary<uint, DateTime>());
+        harness.Pics.Release.TrySetResult();
+        await harness.Owner.WaitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        RunSnapshot run = harness.Owner.GetOperation(request.Id)!;
+        Assert.True(run is { State: "completed", CompletedApps: 1 },
+            $"game {game} has no purchase date any more, and the run ended as {run.State} ({run.Reason}) with {run.CompletedApps} completed games");
+    }
+
+    internal static readonly uint[] ThreePackages = [2_100_001, 2_100_011, 2_100_021];
+
+    internal static uint AppOf(uint packageId) => packageId + 1;
+
+    internal static SteamApps.LicenseListCallback.License[] CreateThreeLicenses() =>
+        ThreePackages.Select(package => CreateLicense(package, LicenseAfterExpiryUtc, 0)).ToArray();
+
+    internal static ConcurrentPrefillTests.PicsCatalog CreateCatalogWithoutTheThirdPackage(Steam3Session session)
+    {
+        var catalog = new ConcurrentPrefillTests.PicsCatalog(session);
+        foreach (uint package in ThreePackages.Take(2))
+        {
+            catalog.AddPackage(package, CreatePackageKeyValues(package, AppOf(package), package + 2, false, null));
+        }
+        return catalog;
     }
 
     internal static void InvokeLicenseListCallback(Steam3Session session, params SteamApps.LicenseListCallback.License[] licenses)

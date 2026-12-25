@@ -1,4 +1,6 @@
 using System.IdentityModel.Tokens.Jwt;
+using System.Reflection;
+using System.Text.Json;
 using Spectre.Console.Testing;
 using SteamKit2;
 using SteamPrefill.Api;
@@ -63,5 +65,32 @@ public sealed class SavedLoginRefusalTests : IDisposable
         Assert.True(
             string.IsNullOrEmpty(reloaded.AccessToken),
             $"result={result}, disconnect={disconnectAfterRefusal}: refused saved token remained stored on disk");
+    }
+
+    // The manager explains a sign-in by its reason when there is one, so a refusal and a dropped connection name none.
+    [Theory(Timeout = 60_000)]
+    [InlineData(true, "login-failed")]
+    [InlineData(false, "auth-lost")]
+    public async Task RefusedOrLostLogin_IsPushedWithoutAReason(bool refused, string errorCode)
+    {
+        JsonElement push = await SavedLoginFileTests.ReadSignInPushAsync(async commands =>
+        {
+            if (refused)
+            {
+                // The daemon refuses a sent login that has run out the way Steam does, before it connects.
+                string expired = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(-1)));
+                CommandRequest signIn = await SignInWhileARunDrainsTests.SignInRequestAsync(commands, "provide-auto-login", refreshToken: expired);
+                await ConcurrentPrefillTests.InvokeAsync(commands, signIn).WaitAsync(TimeSpan.FromSeconds(20));
+                return;
+            }
+            using var api = new SteamPrefillApi(new StaticAuthProvider("test", "test"));
+            DaemonReliabilityTests.PrivateField(commands, "_api").SetValue(commands, api);
+            object generation = DaemonReliabilityTests.PrivateField(commands, "_loginGeneration").GetValue(commands)!;
+            typeof(SocketCommandInterface).GetMethod("HandleAuthenticationLost", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(commands, new object?[] { api, generation, null });
+        });
+
+        Assert.Equal(errorCode, SavedLoginFileTests.Text(push, "errorCode"));
+        Assert.False(push.TryGetProperty("reasonCode", out _), $"the push names a reason: {push}");
     }
 }

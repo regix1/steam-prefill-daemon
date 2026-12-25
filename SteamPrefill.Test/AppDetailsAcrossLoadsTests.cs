@@ -11,6 +11,7 @@ using System.Text.Json;
 using SteamKit2;
 using SteamKit2.Internal;
 using SteamPrefill.Api;
+using SteamPrefill.Handlers.Steam;
 using SteamPrefill.Models;
 using Xunit;
 using static SteamPrefill.Test.ConcurrentPrefillTests;
@@ -112,6 +113,81 @@ public sealed class AppDetailsAcrossLoadsTests
 
         AssertCompleted(run, game, depotsTheRunRead,
             $"The run had the details of game {game}, and a cache check could not read app {hiddenLater} while the run downloaded game {downloading}");
+    }
+
+    // The check fails after the run has read its games and before it lists them.
+    [Theory(Timeout = 60_000)]
+    [InlineData(Game, Game)]
+    [InlineData(GameWithDlc, Dlc)]
+    public async Task GameTheRunHasRead_IsCompletedAlsoWhenACacheCheckFailsBeforeTheRunListsIt(uint game, uint hiddenLater)
+    {
+        using var steam = new SteamWithGaps();
+        string depotsTheRunRead = await steam.CurrentDepotsAsync(game);
+        CacheStatusResult? check = null;
+
+        PrefillPage run = await steam.RunWhileListingAsync(game, async () =>
+        {
+            steam.Update(game);
+            steam.Hidden = hiddenLater;
+            check = await steam.CheckAsync(game);
+            steam.Hidden = null;
+        });
+
+        Assert.Equal(CacheReason.InspectionFailed, Assert.Single(check!.Apps).Reason);
+        AssertCompleted(run, game, depotsTheRunRead,
+            $"The run had the details of game {game}, and a cache check could not read app {hiddenLater} before the run listed its games");
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task GameTheRunCouldNotRead_IsNamedAsFailedAlsoWhenACacheCheckReadsItBeforeTheRunListsIt()
+    {
+        using var steam = new SteamWithGaps { Hidden = Game };
+
+        PrefillPage run = await steam.RunWhileListingAsync(Game, () => steam.ReadAgainAsync("cache check", Game));
+
+        Assert.True(ItemOf(run, Game) is { Result: "failed", Reason: "game-details-unavailable" },
+            $"The run could not read game {Game}, and a cache check read it before the run listed its games. {Describe(run, Game)}.");
+    }
+
+    // The account seems not to own the picked game, and only a missing package can explain that.  A DLC has its own type.
+    [Theory(Timeout = 60_000)]
+    [InlineData(true, "failed", "game-details-unavailable", "size-failed", CacheReason.InspectionFailed)]
+    [InlineData(false, "skipped", "notAttempted", null, CacheReason.MissingApp)]
+    public async Task PickedGameTheAccountSeemsNotToOwn_CountsAsNotReadOnlyWhileAPackageIsMissing(
+        bool packageLeftOut, string result, string reason, string? sizeReason, CacheReason checkReason)
+    {
+        using var steam = new SteamWithGaps();
+        await steam.LoadLicensesAsync(packageLeftOut);
+        uint[] picked = [GameBefore, Game, Dlc];
+
+        PrefillPage run = await steam.RunAsync(("appIds", Json(picked)));
+        List<AppStatus> sizes = await steam.Harness.Manager.GetSelectedAppsStatusAsync(picked.ToList());
+        CacheStatusResult check = await steam.Harness.Manager.CheckCacheStatusAsync([], appIds: picked.ToList(),
+            scope: picked.Select(game => new CacheAppScope { AppId = game, Authority = CacheAuthority.Empty }).ToList(), version: 2);
+
+        Assert.Equal((result, reason), (ItemOf(run, Game).Result, ItemOf(run, Game).Reason));
+        Assert.Equal("completed", ItemOf(run, GameBefore).Result);
+        Assert.Equal("notAttempted", ItemOf(run, Dlc).Reason);
+        Assert.Equal(picked.Take(packageLeftOut ? 2 : 1), sizes.Select(size => size.AppId).Order());
+        Assert.Equal(sizeReason, sizes.SingleOrDefault(size => size.AppId == Game)?.UnavailableReasonCode);
+        Assert.Equal((checkReason, CacheReason.MissingApp),
+            (check.Apps.Single(app => app.AppId == Game).Reason, check.Apps.Single(app => app.AppId == Dlc).Reason));
+    }
+
+    // Most popular games belong to others, so one of them is no sign of a missing package.
+    [Fact(Timeout = 60_000)]
+    public async Task PopularGameTheAccountDoesNotOwn_IsLeftOutAlsoWhileAPackageIsMissing()
+    {
+        using var steam = new SteamWithGaps();
+        await steam.LoadLicensesAsync(packageLeftOut: true);
+        using var popular = new PopularGamesAddress("200 OK",
+            $"{{\"response\":{{\"ranks\":[{{\"rank\":1,\"appid\":{Game}}},{{\"rank\":2,\"appid\":{GameBefore}}}]}}}}");
+
+        PrefillPage run = await steam.RunAsync(("top", "50"));
+
+        Assert.True(popular.Asked, "The run did not ask for the popular games.");
+        Assert.Equal("completed", run.Operation.State);
+        Assert.DoesNotContain(run.Items, item => item.Result == "failed");
     }
 
     // The depot names the lending app and has a manifest of its own, so nothing has to be read from that app.
@@ -249,6 +325,7 @@ public sealed class AppDetailsAcrossLoadsTests
         private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private uint? _heldDepot;
+        private uint? _heldText;
 
         internal SteamWithGaps()
         {
@@ -259,7 +336,11 @@ public sealed class AppDetailsAcrossLoadsTests
             Harness.Pics.AddGameWithDlc(GameWithDlc, Dlc);
             Harness.Pics.AddGameWithSharedDepot(GameWithBorrowedDepot, LendingTool, BorrowedDepot);
 
-            _web = new HttpClient(new CdnAuthorizationTests.CallbackHandler(request => Task.FromResult(SendText(request))));
+            _web = new HttpClient(new CdnAuthorizationTests.CallbackHandler(async request =>
+            {
+                await HoldAsync(request.RequestUri!);
+                return SendText(request);
+            }));
             Replace("_requestProductsAsync", (List<SteamApps.PICSRequest> requests) => SendProductsAsync(requests, withoutTexts: false));
             Replace("_requestHashesAsync", (List<SteamApps.PICSRequest> requests) => SendProductsAsync(requests, withoutTexts: true));
             Replace("_detailsClient", _web);
@@ -311,9 +392,43 @@ public sealed class AppDetailsAcrossLoadsTests
         internal async Task<PrefillPage> RunAsync(params (string Key, string Value)[] options) => await EndAsync(await StartAsync(options));
 
         // Holds the run at the manifest download of one of its games until the other work is done.
-        internal async Task<PrefillPage> RunWhileDownloadingAsync(uint heldGame, Func<Task> otherWork, params uint[] games)
+        internal Task<PrefillPage> RunWhileDownloadingAsync(uint heldGame, Func<Task> otherWork, params uint[] games)
         {
             _heldDepot = heldGame + 1;
+            return RunWhileHeldAsync(otherWork, games);
+        }
+
+        // Holds the run between the refresh of its games and its list of them until the other work is done.  The load in
+        // between is the first to ask for an app that a depot with its own manifest names.
+        internal Task<PrefillPage> RunWhileListingAsync(uint game, Func<Task> otherWork)
+        {
+            KeyValue details = UnknownAppValuesTests.BuildGameKeyValues($"App {GameAfter}", GameAfter + 1, osList: "windows", language: "english");
+            details["depots"][$"{GameAfter + 1}"].Children.Add(new KeyValue("depotfromapp", $"{LendingTool}"));
+            Harness.Pics!.AddApp(GameAfter, details);
+            _heldText = LendingTool;
+            return RunWhileHeldAsync(otherWork, game, GameAfter);
+        }
+
+        // The account owns one game by a package Steam describes.  Steam leaves the other package out, or it holds a
+        // game nobody asks for.
+        internal async Task LoadLicensesAsync(bool packageLeftOut)
+        {
+            LicenseManager licenses = Harness.Session.LicenseManager;
+            DaemonReliabilityTests.PrivateField(licenses, "_requestProductsAsync").SetValue(licenses,
+                (List<SteamApps.PICSRequest> requests) => Harness.Pics!.ProductsAsync(requests));
+            uint[] packages = LicenseManagerTests.ThreePackages[..2];
+            Harness.Pics!.AddPackage(packages[0], LicenseManagerTests.CreatePackageKeyValues(packages[0], GameBefore, GameBefore + 1, false, null));
+            if (!packageLeftOut)
+            {
+                Harness.Pics.AddPackage(packages[1], LicenseManagerTests.CreatePackageKeyValues(packages[1], GameAfter, GameAfter + 1, false, null));
+            }
+            LicenseManagerTests.InvokeLicenseListCallback(Harness.Session,
+                packages.Select(package => LicenseManagerTests.CreateLicense(package, DateTime.UtcNow, 0)).ToArray());
+            await Harness.Session.WaitForLicenseCallback(TimeSpan.FromSeconds(5));
+        }
+
+        private async Task<PrefillPage> RunWhileHeldAsync(Func<Task> otherWork, params uint[] games)
+        {
             CommandRequest run = await StartAsync(("appIds", Json(games)));
             await Task.WhenAny(_held.Task, Harness.Owner.WaitAsync());
             await otherWork();
@@ -390,6 +505,17 @@ public sealed class AppDetailsAcrossLoadsTests
             typeof(ProductAnswer).GetProperty(nameof(ProductAnswer.Results))!
                 .SetValue(answer, new ReadOnlyCollection<SteamApps.PICSProductInfoCallback>([callback]));
             return answer;
+        }
+
+        private async Task HoldAsync(Uri address)
+        {
+            if (address.Segments[2] == $"{_heldText}/")
+            {
+                // Only the run waits, so another load can read the same app meanwhile.
+                _heldText = null;
+                _held.TrySetResult();
+                await _release.Task;
+            }
         }
 
         private HttpResponseMessage SendText(HttpRequestMessage request)
