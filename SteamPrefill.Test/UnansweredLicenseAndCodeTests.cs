@@ -146,15 +146,13 @@ public sealed class UnansweredLicenseAndCodeTests
         var progress = new CallbackProgress();
         await using var server = new SocketServer(Path.Combine(Path.GetTempPath(), $"steam-phone-code-{Guid.NewGuid():N}.sock"));
         using var auth = new SocketAuthProvider(server, progress);
-        var challenges = new Queue<(string Type, string Id)>();
         var logs = new List<(LogLevel Level, string Message)>();
         progress.LogReceived += (level, message) =>
         {
             lock (logs) logs.Add((level, message));
-            System.Text.RegularExpressions.Match sent = PhoneApprovalCodeTests.ChallengeSent.Match(message);
-            if (!sent.Success) return;
-            lock (challenges) challenges.Enqueue((sent.Groups[1].Value, sent.Groups[2].Value));
         };
+        // Added after the handler above, so a challenge's log line is stored before the challenge is.
+        Queue<(string Type, string Id)> challenges = PhoneApprovalCodeTests.RecordChallenges(progress);
 
         int sendAttempts = 0;
         int logCountBeforeSend = 0;

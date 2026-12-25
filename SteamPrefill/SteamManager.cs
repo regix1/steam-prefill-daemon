@@ -324,6 +324,19 @@
             }
         }
 
+        /// <summary>
+        /// Reads the app's depots and filters them by the arguments.  Skipped holds the depots the filter left out because the app
+        /// that lends them has no details.  Unread is asked after the filter, because the filter itself asks for apps the account
+        /// does not own.
+        /// </summary>
+        private async Task<(List<DepotInfo> Depots, List<DepotInfo> Filtered, List<DepotInfo> Skipped, bool Unread)> ReadFilteredDepotsAsync(
+            DownloadArguments arguments, AppInfo app, CancellationToken cancellationToken)
+        {
+            (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(app, cancellationToken);
+            (List<DepotInfo> filtered, List<DepotInfo> skipped) = await _depotHandler.FilterDepotsToDownloadAsync(arguments, depots, cancellationToken);
+            return (depots, filtered, skipped, unread || _appInfoHandler.HasUnreadDetails(app, depots));
+        }
+
         private async Task DownloadSingleAppAsync(AppInfo appInfo, DownloadArguments downloadArgs, DownloadHandler downloadHandler, CancellationToken cancellationToken = default)
         {
             var run = PrefillRun.Current.Value;
@@ -350,14 +363,8 @@
                 : downloadArgs.Mode;
             try
             {
-                (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(appInfo, cancellationToken);
-
-                // Filter depots based on specified language/OS/cpu architecture/etc
-                (filteredDepots, _) = await _depotHandler.FilterDepotsToDownloadAsync(
-                    downloadArgs,
-                    depots,
-                    cancellationToken);
-                if (unread || _appInfoHandler.HasUnreadDetails(appInfo, depots))
+                (_, filteredDepots, _, bool unread) = await ReadFilteredDepotsAsync(downloadArgs, appInfo, cancellationToken);
+                if (unread)
                 {
                     unreadReason = new SteamConnectionException(SteamFailure.GameDetailsUnavailable).ErrorCode;
                 }
@@ -709,15 +716,11 @@
                     var sizing = false;
                     try
                     {
-                        (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(app, loopToken);
-
+                        (List<DepotInfo> depots, List<DepotInfo> filteredDepots, List<DepotInfo> skipped, bool unread) =
+                            await ReadFilteredDepotsAsync(statusArguments, app, loopToken);
                         _ansiConsole.LogMarkupVerbose($"Processing {Cyan(app.Name.EscapeMarkup())}: {depots.Count} depots");
-                        (List<DepotInfo> filteredDepots, List<DepotInfo> unreadDepots) = await _depotHandler.FilterDepotsToDownloadAsync(
-                            statusArguments,
-                            depots,
-                            loopToken);
                         // Ends this app in the last arm below, as an app whose size could not be worked out.
-                        if (unread || unreadDepots.Any() || _appInfoHandler.HasUnreadDetails(app, depots)) throw new UnknownAppException(app.AppId);
+                        if (unread || skipped.Any()) throw new UnknownAppException(app.AppId);
                         _ansiConsole.LogMarkupVerbose($"  Filtered to {filteredDepots.Count} depots");
 
                         // Check if game has no depots for the selected OS
@@ -1037,14 +1040,10 @@
 
                     try
                     {
-                        (List<DepotInfo> depots, bool unread) = await _appInfoHandler.ReadDepotsAsync(game, loopToken);
-
-                        (List<DepotInfo> filteredDepots, List<DepotInfo> unreadDepots) = await _depotHandler.FilterDepotsToDownloadAsync(
-                            statusArguments,
-                            depots,
-                            loopToken);
+                        (List<DepotInfo> depots, List<DepotInfo> filteredDepots, List<DepotInfo> skipped, bool unread) =
+                            await ReadFilteredDepotsAsync(statusArguments, game, loopToken);
                         // Ends this app in the last arm below, as an app whose check failed.
-                        if (unread || unreadDepots.Any() || _appInfoHandler.HasUnreadDetails(game, depots)) throw new UnknownAppException(app);
+                        if (unread || skipped.Any()) throw new UnknownAppException(app);
                         loopToken.ThrowIfCancellationRequested();
 
                         // Check if game has no depots for the selected OS

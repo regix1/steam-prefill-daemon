@@ -17,7 +17,7 @@ namespace SteamPrefill.Test
     [Collection("SteamAccountFile")]
     public sealed class PhoneApprovalCodeTests
     {
-        internal static readonly Regex ChallengeSent = new(@"^Sending credential challenge via socket: (\S+) \(id: (\S+)\)$");
+        private static readonly Regex ChallengeSent = new(@"^Sending credential challenge via socket: (\S+) \(id: (\S+)\)$");
 
         [Fact]
         public async Task ACodeTypedDuringThePhoneWaitIsHandedToTheSignIn()
@@ -25,13 +25,7 @@ namespace SteamPrefill.Test
             var progress = new CallbackProgress();
             await using var server = new SocketServer(Path.Combine(Path.GetTempPath(), $"steam-phone-code-{Guid.NewGuid():N}.sock"));
             using var auth = new SocketAuthProvider(server, progress);
-            var challenges = new Queue<(string Type, string Id)>();
-            progress.LogReceived += (_, message) =>
-            {
-                var sent = ChallengeSent.Match(message);
-                if (!sent.Success) return;
-                lock (challenges) challenges.Enqueue((sent.Groups[1].Value, sent.Groups[2].Value));
-            };
+            Queue<(string Type, string Id)> challenges = RecordChallenges(progress);
 
             var handOff = typeof(SocketAuthProvider).GetMethod("OnPhoneApprovalCode", [typeof(Func<string, Task>)]);
             Assert.True(handOff is not null,
@@ -93,13 +87,7 @@ namespace SteamPrefill.Test
             var progress = new CallbackProgress();
             await using var server = new SocketServer(Path.Combine(Path.GetTempPath(), $"steam-phone-code-{Guid.NewGuid():N}.sock"));
             using var auth = new SocketAuthProvider(server, progress);
-            var challenges = new Queue<(string Type, string Id)>();
-            progress.LogReceived += (_, message) =>
-            {
-                var sent = ChallengeSent.Match(message);
-                if (!sent.Success) return;
-                lock (challenges) challenges.Enqueue((sent.Groups[1].Value, sent.Groups[2].Value));
-            };
+            Queue<(string Type, string Id)> challenges = RecordChallenges(progress);
 
             var handOff = typeof(SocketAuthProvider).GetMethod("OnPhoneApprovalCode", [typeof(Func<string, Task>)]);
             Assert.True(handOff is not null,
@@ -136,14 +124,11 @@ namespace SteamPrefill.Test
             var progress = new CallbackProgress();
             await using var server = new SocketServer(Path.Combine(Path.GetTempPath(), $"steam-phone-code-{Guid.NewGuid():N}.sock"));
             using var auth = new SocketAuthProvider(server, progress);
-            var challenges = new Queue<(string Type, string Id)>();
+            Queue<(string Type, string Id)> challenges = RecordChallenges(progress);
             bool unansweredLogged = false;
             progress.LogReceived += (_, message) =>
             {
                 if (message.StartsWith("Steam did not answer the code", StringComparison.Ordinal)) Volatile.Write(ref unansweredLogged, true);
-                Match sent = ChallengeSent.Match(message);
-                if (!sent.Success) return;
-                lock (challenges) challenges.Enqueue((sent.Groups[1].Value, sent.Groups[2].Value));
             };
             var accepted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             int sends = 0;
@@ -166,6 +151,19 @@ namespace SteamPrefill.Test
 
             Assert.Equal("FGHIJ", await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.True(Volatile.Read(ref unansweredLogged), "the unanswered code left no line in the log");
+        }
+
+        /// <summary>Every challenge the daemon sends from now on, read from the log line it writes for each.</summary>
+        internal static Queue<(string Type, string Id)> RecordChallenges(CallbackProgress progress)
+        {
+            var challenges = new Queue<(string Type, string Id)>();
+            progress.LogReceived += (_, message) =>
+            {
+                Match sent = ChallengeSent.Match(message);
+                if (!sent.Success) return;
+                lock (challenges) challenges.Enqueue((sent.Groups[1].Value, sent.Groups[2].Value));
+            };
+            return challenges;
         }
 
         /// <summary>The id of the next challenge of <paramref name="type"/> the daemon sends within ten seconds, passing over

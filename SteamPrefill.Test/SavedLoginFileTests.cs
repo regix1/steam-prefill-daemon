@@ -1,4 +1,3 @@
-using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -55,7 +54,7 @@ public sealed class SavedLoginFileTests : IDisposable
     [Fact(Timeout = 60_000)]
     public async Task ASentLoginThatIsAlreadySavedIsErasedWhenSteamRefusesItAsync()
     {
-        string token = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(30)));
+        string token = StoredLoginTests.Token(30);
         SavedLoginOutlivesRefusedReadsTests.Load().SetCredentialsFromToken("saved-user", token);
         using var session = new Steam3Session(new TestConsole(), new StaticAuthProvider("test", "test"),
             sentLogin: new AutoLoginCredentials { Username = "saved-user", RefreshToken = token });

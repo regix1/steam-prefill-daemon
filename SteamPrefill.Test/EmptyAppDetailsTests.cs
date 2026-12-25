@@ -1,13 +1,6 @@
-using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.Globalization;
-using System.IO.Compression;
 using System.Net;
-using System.Net.Sockets;
-using System.Reflection;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using SteamKit2;
 using SteamKit2.Internal;
@@ -58,7 +51,7 @@ public sealed class EmptyAppDetailsTests
     {
         using var steam = new LimitedSteam();
 
-        PrefillPage run = await steam.RunAsync(("appIds", Json(ChosenGames)), ("mode", mode));
+        PrefillPage run = await steam.Harness.RunAsync(("appIds", ManagerHarness.Json(ChosenGames)), ("mode", mode));
 
         AssertDownloaded(run, WithDepots(ChosenGames));
     }
@@ -77,7 +70,7 @@ public sealed class EmptyAppDetailsTests
             }
         });
 
-        PrefillPage run = await steam.RunAsync(("appIds", Json(game, EarlyAccessGame)), ("os", "linux"));
+        PrefillPage run = await steam.Harness.RunAsync(("appIds", ManagerHarness.Json(game, EarlyAccessGame)), ("os", "linux"));
 
         AssertDownloaded(run, [$"{game}: {game + 2}", .. WithDepots(EarlyAccessGame)]);
 
@@ -104,7 +97,7 @@ public sealed class EmptyAppDetailsTests
             steam.FullTexts = 0;
         }
 
-        PrefillPage run = await steam.RunAsync(("all", "true"));
+        PrefillPage run = await steam.Harness.RunAsync(("all", "true"));
 
         AssertDownloaded(run, WithDepots(AllGames));
     }
@@ -116,7 +109,7 @@ public sealed class EmptyAppDetailsTests
         using var steam = new LimitedSteam();
         steam.Play(played);
 
-        AssertDownloaded(await steam.RunAsync(("recent", "true")), WithDepots(played));
+        AssertDownloaded(await steam.Harness.RunAsync(("recent", "true")), WithDepots(played));
     }
 
     [Fact(Timeout = 60_000)]
@@ -126,7 +119,7 @@ public sealed class EmptyAppDetailsTests
         using var steam = new LimitedSteam();
         steam.Buy(daysAgo: 1, bought);
 
-        AssertDownloaded(await steam.RunAsync(("recently_purchased", "true")), WithDepots(bought));
+        AssertDownloaded(await steam.Harness.RunAsync(("recently_purchased", "true")), WithDepots(bought));
     }
 
     // The page and the daemon's own log both say two weeks.
@@ -137,7 +130,7 @@ public sealed class EmptyAppDetailsTests
         steam.Buy(daysAgo: 13, PlainGames[0]);
         steam.Buy(daysAgo: 15, PlainGames[1]);
 
-        AssertDownloaded(await steam.RunAsync(("recently_purchased", "true")), WithDepots(PlainGames[0]));
+        AssertDownloaded(await steam.Harness.RunAsync(("recently_purchased", "true")), WithDepots(PlainGames[0]));
     }
 
     [Fact(Timeout = 60_000)]
@@ -148,9 +141,11 @@ public sealed class EmptyAppDetailsTests
         using var steam = new LimitedSteam();
         steam.Harness.Pics!.AddGame(gameOfOthers);
         steam.GiveUp(gameOfOthers);
-        using var popular = new PopularGames([owned[0], gameOfOthers, owned[1], owned[2]]);
+        uint[] ranked = [owned[0], gameOfOthers, owned[1], owned[2]];
+        using var popular = new PopularGamesAddress("200 OK",
+            $"{{\"response\":{{\"ranks\":[{string.Join(",", ranked.Select((game, index) => $"{{\"rank\":{index + 1},\"appid\":{game}}}"))}]}}}}");
 
-        PrefillPage run = await steam.RunAsync(("top", "50"));
+        PrefillPage run = await steam.Harness.RunAsync(("top", "50"));
 
         Assert.True(popular.Asked, "The run did not ask for the popular games.");
         AssertDownloaded(run, WithDepots(owned));
@@ -167,11 +162,11 @@ public sealed class EmptyAppDetailsTests
         steam.Play(played);
         steam.Buy(daysAgo: 1, bought);
 
-        CommandRequest firstRun = await steam.StartAsync((first, "true"));
-        await Task.WhenAny(steam.Held.Task, steam.EndAsync(firstRun));
-        CommandRequest secondRun = await steam.StartAsync((second, "true"));
+        CommandRequest firstRun = await steam.Harness.StartRunAsync((first, "true"));
+        await Task.WhenAny(steam.Held.Task, steam.Harness.EndRunAsync(firstRun));
+        CommandRequest secondRun = await steam.Harness.StartRunAsync((second, "true"));
         steam.Release.TrySetResult();
-        PrefillPage[] runs = [await steam.EndAsync(firstRun), await steam.EndAsync(secondRun)];
+        PrefillPage[] runs = [await steam.Harness.EndRunAsync(firstRun), await steam.Harness.EndRunAsync(secondRun)];
 
         // A game both runs want is downloaded by one of them.
         AssertSame($"The two runs ended as {string.Join(" and ", runs.Select(run => run.Operation.State))}; their downloads",
@@ -204,7 +199,7 @@ public sealed class EmptyAppDetailsTests
             (EarlyAccessGame, EarlyAccessGame, EarlyAccessGame + 1)
         })
         {
-            cached.Add(new CachedDepotInput { AppId = game, DepotId = depot, ManifestId = await steam.ManifestAsync(owner, depot) });
+            cached.Add(new CachedDepotInput { AppId = game, DepotId = depot, ManifestId = await steam.Harness.Pics!.ManifestAsync(owner, depot) });
         }
 
         CacheStatusResult result = await steam.Harness.Manager.CheckCacheStatusAsync(
@@ -229,7 +224,7 @@ public sealed class EmptyAppDetailsTests
         };
 
         AssertListed(await steam.ListAsync(), AllGames);
-        AssertDownloaded(await steam.RunAsync(("all", "true")), WithDepots(AllGames));
+        AssertDownloaded(await steam.Harness.RunAsync(("all", "true")), WithDepots(AllGames));
     }
 
     [Theory(Timeout = 60_000)]
@@ -265,7 +260,7 @@ public sealed class EmptyAppDetailsTests
         steam.Play(PlainGames[0], game);
         steam.Buy(daysAgo: 1, PlainGames[0], game);
 
-        PrefillPage run = await steam.RunAsync((option, option == "appIds" ? Json(PlainGames[0], game) : "true"));
+        PrefillPage run = await steam.Harness.RunAsync((option, option == "appIds" ? ManagerHarness.Json(PlainGames[0], game) : "true"));
 
         PrefillItem item = run.Items.Single(item => item.AppId == $"{game}");
         Assert.True(run.Operation.State != "completed" && item is { Result: "failed", Reason: "game-details-unavailable" },
@@ -280,7 +275,7 @@ public sealed class EmptyAppDetailsTests
         using var steam = new LimitedSteam();
 
         CommandResponse list = await steam.ListAsync();
-        PrefillPage run = await steam.RunAsync(("appIds", Json(EarlyAccessGame)));
+        PrefillPage run = await steam.Harness.RunAsync(("appIds", ManagerHarness.Json(EarlyAccessGame)));
 
         Assert.True(list.Success, list.Error);
         string? listed = Assert.IsType<List<OwnedGame>>(list.Data).SingleOrDefault(game => game.AppId == EarlyAccessGame)?.Name;
@@ -299,9 +294,9 @@ public sealed class EmptyAppDetailsTests
         for (int update = 1; update <= 2; update++)
         {
             steam.Harness.Pics!.AddGame(game);
-            PrefillPage run = await steam.RunAsync(("appIds", Json(game)));
+            PrefillPage run = await steam.Harness.RunAsync(("appIds", ManagerHarness.Json(game)));
 
-            ulong current = await steam.ManifestAsync(game, game + 1);
+            ulong current = await steam.Harness.Pics!.ManifestAsync(game, game + 1);
             ulong? downloaded = run.Items.Single().Depots?.Single().ManifestId;
             Assert.True(run.Operation.CompletedApps == 1 && downloaded == current,
                 $"Update {update} gave the game manifest {current}; the run ended as {run.Operation.State} with {run.Operation.CompletedApps} games downloaded and manifest '{downloaded}'.");
@@ -314,11 +309,11 @@ public sealed class EmptyAppDetailsTests
     public async Task CancelWhileDetailsAreRead_EndsTheRunAsCanceled(int textsReadBefore)
     {
         using var steam = new LimitedSteam { TextsBeforeHold = textsReadBefore };
-        CommandRequest run = await steam.StartAsync(("all", "true"));
-        await Task.WhenAny(steam.Held.Task, steam.EndAsync(run));
+        CommandRequest run = await steam.Harness.StartRunAsync(("all", "true"));
+        await Task.WhenAny(steam.Held.Task, steam.Harness.EndRunAsync(run));
 
-        await InvokeAsync(steam.Harness.Commands, new CommandRequest { Type = "cancel-prefill", Parameters = LimitedSteam.ParametersFor(run) });
-        PrefillPage page = await steam.EndAsync(run);
+        await InvokeAsync(steam.Harness.Commands, new CommandRequest { Type = "cancel-prefill", Parameters = ManagerHarness.ParametersFor(run) });
+        PrefillPage page = await steam.Harness.EndRunAsync(run);
 
         Assert.True(page.Operation is { State: "canceled", CompletedApps: 0 },
             $"The run was canceled while it read the details of its games, but it ended as {page.Operation.State} with {page.Operation.SkippedApps} skipped games.");
@@ -330,8 +325,6 @@ public sealed class EmptyAppDetailsTests
         NeverSent = game,
         AddressAnswer = appId => appId != game ? HttpStatusCode.OK : connectionBreaks ? null : HttpStatusCode.NotFound
     };
-
-    private static string Json(params uint[] appIds) => JsonSerializer.Serialize(appIds);
 
     private static string[] WithDepots(params uint[] games) => games.Select(game => game switch
     {
@@ -380,8 +373,8 @@ public sealed class EmptyAppDetailsTests
                 new KeyValue("common") { Children = { new KeyValue("type", "game"), new KeyValue("name", "Public part") } }
             }
         };
-        // Each text Steam has named so far, under its web address, with the change number Steam gave it.
-        private readonly ConcurrentDictionary<string, (uint Change, byte[] Body)> _texts = new();
+        // Each text Steam has named so far.
+        private readonly SteamTexts _texts = new();
         private readonly Dictionary<uint, DateTime> _purchases = new();
         private readonly CPlayer_GetOwnedGames_Response _played = new();
         private readonly HttpClient _web;
@@ -403,11 +396,12 @@ public sealed class EmptyAppDetailsTests
             Harness.Pics.AddGame(EarlyAccessGame, "prerelease");
 
             _web = new HttpClient(new CdnAuthorizationTests.CallbackHandler(SendTextAsync));
-            Replace<Func<List<uint>, Task<SteamApps.PICSTokensCallback>>>(Harness.Catalog, "_requestAccessTokensAsync", SendTokensAsync);
-            Replace<Func<List<SteamApps.PICSRequest>, Task<ProductAnswer>>>(Harness.Catalog, "_requestProductsAsync", requests => SendProductsAsync(requests, withoutTexts: false));
-            Replace<Func<List<SteamApps.PICSRequest>, Task<ProductAnswer>>>(Harness.Catalog, "_requestHashesAsync", requests => SendProductsAsync(requests, withoutTexts: true));
-            Replace(Harness.Catalog, "_detailsClient", _web);
-            Replace(Harness.Session.LicenseManager, "_appPurchaseTimeLookup", _purchases);
+            SteamTexts.Connect(Harness.Catalog, requests => SendProductsAsync(requests, withoutTexts: false),
+                requests => SendProductsAsync(requests, withoutTexts: true), _web);
+            DaemonReliabilityTests.PrivateField(Harness.Catalog, "_requestAccessTokensAsync")
+                .SetValue(Harness.Catalog, (Func<List<uint>, Task<SteamApps.PICSTokensCallback>>)SendTokensAsync);
+            DaemonReliabilityTests.PrivateField(Harness.Session.LicenseManager, "_appPurchaseTimeLookup")
+                .SetValue(Harness.Session.LicenseManager, _purchases);
         }
 
         internal ManagerHarness Harness { get; }
@@ -440,55 +434,13 @@ public sealed class EmptyAppDetailsTests
             Harness.Session.LicenseManager._userLicenses.OwnedDepotIds.Remove(game + 1);
         }
 
-        internal async Task<ulong> ManifestAsync(uint appId, uint depotId)
-        {
-            ProductAnswer answer = await Harness.Pics!.ProductsAsync([new SteamApps.PICSRequest(appId)]);
-            return answer.Results!.Single().Apps[appId].KeyValues["depots"][$"{depotId}"]["manifests"]["public"]["gid"].AsUnsignedLong();
-        }
-
+        // Without the time it was made, so two lists of the same games are equal.
         internal async Task<CommandResponse> ListAsync()
         {
-            CommandResponse list = await InvokeAsync(Harness.Commands, new CommandRequest { Id = "list", Type = "get-owned-games" });
+            CommandResponse list = await Harness.ListAsync();
             list.CompletedAt = default;
             return list;
         }
-
-        internal async Task<PrefillPage> RunAsync(params (string Key, string Value)[] options) => await EndAsync(await StartAsync(options));
-
-        internal async Task<CommandRequest> StartAsync(params (string Key, string Value)[] options)
-        {
-            CommandRequest run = Harness.PrefillRequest(await Harness.StatusAsync(), 0);
-            run.Parameters!.Remove("appIds");
-            foreach ((string key, string value) in options)
-            {
-                run.Parameters[key] = value;
-            }
-            CommandResponse accepted = await InvokeAsync(Harness.Commands, run);
-            Assert.True(accepted.Success, accepted.Error);
-            return run;
-        }
-
-        internal async Task<PrefillPage> EndAsync(CommandRequest run)
-        {
-            Stopwatch waited = Stopwatch.StartNew();
-            while (Harness.Owner.GetOperation(run.Id)!.State is string state and not ("completed" or "failed" or "canceled"))
-            {
-                Assert.True(waited.Elapsed < TimeSpan.FromSeconds(40), $"The run did not end within 40 seconds; it is still {state}.");
-                await Task.Delay(20);
-            }
-            CommandResponse page = await InvokeAsync(Harness.Commands, new CommandRequest { Type = "get-operation", Parameters = ParametersFor(run) });
-            return Assert.IsType<PrefillPage>(page.Data);
-        }
-
-        internal static Dictionary<string, string> ParametersFor(CommandRequest run) => new()
-        {
-            ["operationId"] = run.Id,
-            ["daemonInstanceId"] = run.Parameters!["daemonInstanceId"]
-        };
-
-        // A daemon that never asks for hashes or web texts has no field for them, and its own answers then fail the test.
-        private static void Replace<T>(object owner, string field, T value) =>
-            DaemonReliabilityTests.PrivateField(owner, field)?.SetValue(owner, value);
 
         private Task<SteamApps.PICSTokensCallback> SendTokensAsync(List<uint> appIds)
         {
@@ -496,7 +448,7 @@ public sealed class EmptyAppDetailsTests
             message.Body.app_access_tokens.AddRange(appIds.Where(appId => appId == EarlyAccessGame)
                 .Select(appId => new CMsgClientPICSAccessTokenResponse.AppToken { appid = appId, access_token = EarlyAccessToken }));
             message.Body.app_denied_tokens.AddRange(appIds.Where(appId => appId != EarlyAccessGame));
-            return Task.FromResult(Receive<SteamApps.PICSTokensCallback>(message));
+            return Task.FromResult(SteamTexts.Receive<SteamApps.PICSTokensCallback>(message));
         }
 
         private async Task<ProductAnswer> SendProductsAsync(List<SteamApps.PICSRequest> requests, bool withoutTexts)
@@ -513,34 +465,22 @@ public sealed class EmptyAppDetailsTests
                     continue;
                 }
                 bool publicPartOnly = request.ID == EarlyAccessGame && request.AccessToken != EarlyAccessToken;
-                using var text = new MemoryStream();
-                (publicPartOnly ? PublicPart : app.KeyValues).SaveToStream(text, asBinary: false);
-                byte[] hash = SHA1.HashData(text.ToArray());
-                // The hash leaves out the zero byte that ends each text.
-                text.WriteByte(0);
-                (uint change, byte[] body) = _texts.GetOrAdd(
-                    $"/appinfo/{request.ID}/sha/{Convert.ToHexString(hash).ToLowerInvariant()}.txt.gz",
-                    _ => ((uint)_texts.Count + 1, text.ToArray()));
+                (byte[] hash, byte[] text) = _texts.Add(request.ID, publicPartOnly ? PublicPart : app.KeyValues);
                 bool full = !withoutTexts && request.ID != NeverSent && (FullTexts-- > 0 || (request.ID == AnsweredAlone && requests.Count == 1));
                 message.Body.apps.Add(new CMsgClientPICSProductInfoResponse.AppInfo
                 {
                     appid = request.ID,
-                    change_number = change,
+                    change_number = BitConverter.ToUInt32(hash),
                     missing_token = publicPartOnly,
                     sha = hash,
-                    size = (uint)body.Length,
-                    buffer = full ? body : null
+                    size = (uint)text.Length,
+                    buffer = full ? text : null
                 });
             }
             typeof(ProductAnswer).GetProperty(nameof(ProductAnswer.Results))!
-                .SetValue(answer, new ReadOnlyCollection<SteamApps.PICSProductInfoCallback>([Receive<SteamApps.PICSProductInfoCallback>(message)]));
+                .SetValue(answer, new ReadOnlyCollection<SteamApps.PICSProductInfoCallback>([SteamTexts.Receive<SteamApps.PICSProductInfoCallback>(message)]));
             return answer;
         }
-
-        // Reads the message the way SteamKit2 reads one that came from Steam.
-        private static T Receive<T>(IClientMsg message) where T : CallbackMsg =>
-            (T)Activator.CreateInstance(typeof(T), BindingFlags.Instance | BindingFlags.NonPublic, null,
-                [new PacketClientMsgProtobuf(message.MsgType, message.Serialize())], null)!;
 
         private async Task<HttpResponseMessage> SendTextAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -550,7 +490,7 @@ public sealed class EmptyAppDetailsTests
                 await Release.Task.WaitAsync(cancellationToken);
             }
             Uri address = request.RequestUri!;
-            if (address.Host != WebHost || !_texts.TryGetValue(address.AbsolutePath, out (uint Change, byte[] Body) text))
+            if (address.Host != WebHost || _texts.Find(address) is not byte[] text)
             {
                 return new HttpResponseMessage(HttpStatusCode.NotFound);
             }
@@ -560,12 +500,7 @@ public sealed class EmptyAppDetailsTests
             {
                 return new HttpResponseMessage(status);
             }
-            using var zipped = new MemoryStream();
-            using (var gzip = new GZipStream(zipped, CompressionMode.Compress, leaveOpen: true))
-            {
-                gzip.Write(text.Body);
-            }
-            return new HttpResponseMessage(status) { Content = new ByteArrayContent(zipped.ToArray()) };
+            return new HttpResponseMessage(status) { Content = new ByteArrayContent(SteamTexts.Zip(text)) };
         }
 
         public void Dispose()
@@ -573,62 +508,6 @@ public sealed class EmptyAppDetailsTests
             Release.TrySetResult();
             Harness.Dispose();
             _web.Dispose();
-        }
-    }
-
-    // The daemon asks for the popular games with a client of its own.  .NET announces each request before it connects,
-    // and this sends the one for that list to a listener on this machine.
-    private sealed class PopularGames : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
-    {
-        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
-        private readonly List<IDisposable> _subscriptions = new();
-
-        internal PopularGames(uint[] games)
-        {
-            _listener.Start();
-            _ = Task.Run(async () =>
-            {
-                using TcpClient client = await _listener.AcceptTcpClientAsync();
-                NetworkStream stream = client.GetStream();
-                _ = await stream.ReadAsync(new byte[4096]);
-                string body = $"{{\"response\":{{\"ranks\":[{string.Join(",", games.Select((game, index) => $"{{\"rank\":{index + 1},\"appid\":{game}}}"))}]}}}}";
-                await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}"));
-            });
-            _subscriptions.Add(DiagnosticListener.AllListeners.Subscribe(this));
-        }
-
-        internal bool Asked { get; private set; }
-
-        public void OnNext(DiagnosticListener source)
-        {
-            if (source.Name == "HttpHandlerDiagnosticListener")
-            {
-                _subscriptions.Add(source.Subscribe(this));
-            }
-        }
-
-        public void OnNext(KeyValuePair<string, object?> message)
-        {
-            if (message.Key == "System.Net.Http.HttpRequestOut.Start"
-                && message.Value!.GetType().GetProperty("Request")!.GetValue(message.Value) is HttpRequestMessage { RequestUri.AbsolutePath: "/ISteamChartsService/GetMostPlayedGames/v1/" } request)
-            {
-                Asked = true;
-                request.RequestUri = new Uri($"http://{_listener.LocalEndpoint}/");
-            }
-        }
-
-        public void OnCompleted()
-        {
-        }
-
-        public void OnError(Exception error)
-        {
-        }
-
-        public void Dispose()
-        {
-            _subscriptions.ForEach(subscription => subscription.Dispose());
-            _listener.Stop();
         }
     }
 }

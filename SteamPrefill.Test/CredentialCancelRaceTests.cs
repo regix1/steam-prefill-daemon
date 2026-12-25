@@ -36,13 +36,7 @@ namespace SteamPrefill.Test
             var progress = new CallbackProgress();
             await using var server = new SocketServer(Path.Combine(Path.GetTempPath(), $"steam-auth-race-{Guid.NewGuid():N}.sock"));
             using var auth = new SocketAuthProvider(server, progress);
-            var challenges = new Queue<(string Type, string Id)>();
-            progress.LogReceived += (_, message) =>
-            {
-                System.Text.RegularExpressions.Match sent = PhoneApprovalCodeTests.ChallengeSent.Match(message);
-                if (!sent.Success) return;
-                lock (challenges) challenges.Enqueue((sent.Groups[1].Value, sent.Groups[2].Value));
-            };
+            Queue<(string Type, string Id)> challenges = PhoneApprovalCodeTests.RecordChallenges(progress);
             using var cancellation = new CancellationTokenSource();
             using var session = new Steam3Session(new TestConsole(), auth);
             var authenticator = new SecureSteamAuthenticator(auth, cancellation.Token);

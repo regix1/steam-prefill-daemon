@@ -1,8 +1,5 @@
-using System.Collections.Concurrent;
-using System.IO.Compression;
 using System.Net;
 using System.Reflection;
-using System.Security.Cryptography;
 using System.Text;
 using LancachePrefill.Common;
 using Spectre.Console.Testing;
@@ -339,7 +336,7 @@ public sealed class MissingSteamAnswersTests
     // than fullTexts of them.
     private sealed class SteamWithFiles : IDisposable
     {
-        private readonly ConcurrentDictionary<string, byte[]> _files = new();
+        private readonly SteamTexts _texts = new();
         private readonly HttpClient _web;
         private int _fullTexts;
         private int _downloads;
@@ -351,9 +348,8 @@ public sealed class MissingSteamAnswersTests
             Harness.Pics!.AddGame(Game);
             Harness.Pics.AddGame(OtherGame);
             _web = new HttpClient(new CdnAuthorizationTests.CallbackHandler(SendFileAsync));
-            Replace("_requestProductsAsync", (List<SteamApps.PICSRequest> requests) => AnswerAsync(requests, hashesOnly: false));
-            Replace("_requestHashesAsync", (List<SteamApps.PICSRequest> requests) => AnswerAsync(requests, hashesOnly: true));
-            Replace("_detailsClient", _web);
+            SteamTexts.Connect(Harness.Catalog, requests => AnswerAsync(requests, hashesOnly: false),
+                requests => AnswerAsync(requests, hashesOnly: true), _web);
         }
 
         internal ManagerHarness Harness { get; }
@@ -365,21 +361,12 @@ public sealed class MissingSteamAnswersTests
         internal TaskCompletionSource Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        private void Replace(string field, object value) =>
-            DaemonReliabilityTests.PrivateField(Harness.Catalog, field)?.SetValue(Harness.Catalog, value);
-
         private async Task<ProductAnswer> AnswerAsync(List<SteamApps.PICSRequest> requests, bool hashesOnly)
         {
             ProductAnswer answer = await Harness.Pics!.ProductsAsync(requests);
             foreach (Product app in answer.Results!.Single().Apps.Values)
             {
-                using var text = new MemoryStream();
-                app.KeyValues.SaveToStream(text, asBinary: false);
-                byte[] hash = SHA1.HashData(text.ToArray());
-                // The hash leaves out the zero byte that ends each file.
-                text.WriteByte(0);
-                _files[$"/appinfo/{app.ID}/sha/{Convert.ToHexString(hash).ToLowerInvariant()}.txt.gz"] = Zip(text.ToArray());
-                typeof(Product).GetProperty(nameof(Product.SHAHash))!.SetValue(app, hash);
+                typeof(Product).GetProperty(nameof(Product.SHAHash))!.SetValue(app, _texts.Add(app.ID, app.KeyValues).Hash);
                 typeof(Product).GetField("HttpHost", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(app, "details.invalid");
                 typeof(Product).GetProperty(nameof(Product.UseHttp))!.SetValue(app, true);
                 if (hashesOnly || _fullTexts-- <= 0)
@@ -408,28 +395,18 @@ public sealed class MissingSteamAnswersTests
                 Held.TrySetResult();
                 await Release.Task.WaitAsync(cancellationToken);
             }
-            byte[] file = _files[address.AbsolutePath];
+            byte[] file = SteamTexts.Zip(_texts.Find(address) ?? throw new KeyNotFoundException(address.AbsolutePath));
             if (address.Segments[2] == $"{OtherGame}/")
             {
                 file = FileFault switch
                 {
-                    "holds another text" => Zip(Encoding.UTF8.GetBytes("\"appinfo\"\n{\n}\n\0")),
+                    "holds another text" => SteamTexts.Zip(Encoding.UTF8.GetBytes("\"appinfo\"\n{\n}\n\0")),
                     "is cut off" => file[..^20],
                     "is a web page" => Encoding.UTF8.GetBytes("<html></html>"),
                     _ => file
                 };
             }
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(file) };
-        }
-
-        private static byte[] Zip(byte[] text)
-        {
-            using var zipped = new MemoryStream();
-            using (var gzip = new GZipStream(zipped, CompressionMode.Compress, leaveOpen: true))
-            {
-                gzip.Write(text);
-            }
-            return zipped.ToArray();
         }
 
         public void Dispose()

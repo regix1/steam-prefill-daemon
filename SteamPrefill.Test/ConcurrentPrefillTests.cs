@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Reflection;
+using System.Text.Json;
 using LancachePrefill.Common;
 using Moq;
 using Spectre.Console;
@@ -924,6 +926,44 @@ public sealed class ConcurrentPrefillTests
             }
         };
 
+        internal static string Json(params uint[] appIds) => JsonSerializer.Serialize(appIds);
+
+        internal Task<CommandResponse> ListAsync() => InvokeAsync(Commands, new CommandRequest { Type = "get-owned-games" });
+
+        internal async Task<PrefillPage> RunAsync(params (string Key, string Value)[] options) => await EndRunAsync(await StartRunAsync(options));
+
+        internal async Task<CommandRequest> StartRunAsync(params (string Key, string Value)[] options)
+        {
+            CommandRequest run = PrefillRequest(await StatusAsync(), 0);
+            run.Parameters!.Remove("appIds");
+            foreach ((string key, string value) in options)
+            {
+                run.Parameters[key] = value;
+            }
+            CommandResponse accepted = await InvokeAsync(Commands, run);
+            Assert.True(accepted.Success, accepted.Error);
+            return run;
+        }
+
+        // Asks for the run by its number, so another run beside it does not matter.
+        internal async Task<PrefillPage> EndRunAsync(CommandRequest run)
+        {
+            Stopwatch waited = Stopwatch.StartNew();
+            while (Owner.GetOperation(run.Id)!.State is string state and not ("completed" or "failed" or "canceled"))
+            {
+                Assert.True(waited.Elapsed < TimeSpan.FromSeconds(40), $"The run did not end within 40 seconds; it is still {state}.");
+                await Task.Delay(20);
+            }
+            CommandResponse page = await InvokeAsync(Commands, new CommandRequest { Type = "get-operation", Parameters = ParametersFor(run) });
+            return Assert.IsType<PrefillPage>(page.Data);
+        }
+
+        internal static Dictionary<string, string> ParametersFor(CommandRequest run) => new()
+        {
+            ["operationId"] = run.Id,
+            ["daemonInstanceId"] = run.Parameters!["daemonInstanceId"]
+        };
+
         private AppInfoHandler MockCatalog(IAnsiConsole console)
         {
             var catalog = new Mock<AppInfoHandler>(console, Session, Session.LicenseManager);
@@ -1044,6 +1084,13 @@ public sealed class ConcurrentPrefillTests
             typeof(AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet).GetProperty(nameof(AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet.Results))!
                 .SetValue(result, new System.Collections.ObjectModel.ReadOnlyCollection<SteamApps.PICSProductInfoCallback>(new[] { callback }));
             return result;
+        }
+
+        // The manifest Steam names now for an app's depot.
+        internal async Task<ulong> ManifestAsync(uint appId, uint depotId)
+        {
+            AsyncJobMultiple<SteamApps.PICSProductInfoCallback>.ResultSet answer = await ProductsAsync([new SteamApps.PICSRequest(appId)]);
+            return answer.Results!.Single().Apps[appId].KeyValues["depots"][$"{depotId}"]["manifests"]["public"]["gid"].AsUnsignedLong();
         }
 
         private static Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo> BuildProducts(

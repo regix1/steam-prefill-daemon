@@ -247,25 +247,6 @@ public sealed class GameNamesAndMissingAnswersTests
 
     private static string Text(uint id) => id.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-    internal static async Task<PrefillPage> PrefillAsync(ManagerHarness harness, params uint[] appIds)
-    {
-        StatusData status = await harness.StatusAsync();
-        CommandRequest request = harness.PrefillRequest(status, appIds[0]);
-        request.Parameters!["appIds"] = "[" + string.Join(",", appIds) + "]";
-        request.Parameters["os"] = "windows";
-
-        CommandResponse accepted = await InvokeAsync(harness.Commands, request);
-        Assert.True(accepted.Success, accepted.Error);
-        await harness.Owner.WaitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-
-        return Assert.IsType<PrefillPage>((await InvokeAsync(harness.Commands, new CommandRequest
-        {
-            Type = "get-operation",
-            Parameters = new Dictionary<string, string>
-            {
-                ["operationId"] = request.Id,
-                ["daemonInstanceId"] = status.DaemonInstanceId!
-            }
-        })).Data);
-    }
+    internal static Task<PrefillPage> PrefillAsync(ManagerHarness harness, params uint[] appIds) =>
+        harness.RunAsync(("appIds", ManagerHarness.Json(appIds)), ("os", "windows"));
 }

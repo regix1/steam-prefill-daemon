@@ -1,4 +1,3 @@
-using System.IdentityModel.Tokens.Jwt;
 using System.Runtime.CompilerServices;
 using Spectre.Console.Testing;
 using SteamKit2;
@@ -52,7 +51,7 @@ public sealed class RefusedLogonKeepsCellIdTests : IDisposable
             using var session = new Steam3Session(new TestConsole());
             var store = (UserAccountStore)DaemonReliabilityTests.PrivateField(session, "_userAccountStore").GetValue(session)!;
             store.CurrentUsername = "saved-user";
-            store.AccessToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(30)));
+            store.AccessToken = StoredLoginTests.Token(30);
             store.Save();
 
             _ = await DaemonReliabilityTests.RunLoginWithLogonResultsAsync(session, disconnectAfterRefusal: false, result);

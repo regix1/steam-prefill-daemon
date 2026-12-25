@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
-using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -2660,7 +2659,7 @@ public sealed class DaemonReliabilityTests
     {
         using var session = new Steam3Session(ConsoleWithCodes(1), new StaticAuthProvider("test", "test"));
         var store = (SteamPrefill.Settings.UserAccountStore)PrivateField(session, "_userAccountStore").GetValue(session)!;
-        store.AccessToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(30)));
+        store.AccessToken = StoredLoginTests.Token(30);
         var client = (SteamClient)PrivateField(session, "_steamClient").GetValue(session)!;
         AppSteamLeavesOutTests.SetConnected(client);
         FieldInfo loggedOnField = PrivateField(session, "_loggedOn");
@@ -2726,7 +2725,7 @@ public sealed class DaemonReliabilityTests
     internal static async Task<Exception?> RunLoginWithLogonResultsAsync(Steam3Session session, bool disconnectAfterRefusal, params EResult[] results)
     {
         var store = (SteamPrefill.Settings.UserAccountStore)PrivateField(session, "_userAccountStore").GetValue(session)!;
-        store.AccessToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(30)));
+        store.AccessToken = StoredLoginTests.Token(30);
         var client = (SteamClient)PrivateField(session, "_steamClient").GetValue(session)!;
         AppSteamLeavesOutTests.SetConnected(client);
         FieldInfo loggedOnField = PrivateField(session, "_loggedOn");

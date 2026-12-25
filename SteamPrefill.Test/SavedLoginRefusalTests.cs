@@ -1,4 +1,3 @@
-using System.IdentityModel.Tokens.Jwt;
 using System.Reflection;
 using System.Text.Json;
 using Spectre.Console.Testing;
@@ -48,7 +47,7 @@ public sealed class SavedLoginRefusalTests : IDisposable
 
         var store = (UserAccountStore)DaemonReliabilityTests.PrivateField(session, "_userAccountStore").GetValue(session)!;
         store.CurrentUsername = "saved-user";
-        store.AccessToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(30)));
+        store.AccessToken = StoredLoginTests.Token(30);
         store.Save();
 
         EResult[] results = result == EResult.InvalidPassword && !disconnectAfterRefusal
@@ -78,7 +77,7 @@ public sealed class SavedLoginRefusalTests : IDisposable
             if (refused)
             {
                 // The daemon refuses a sent login that has run out the way Steam does, before it connects.
-                string expired = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(-1)));
+                string expired = StoredLoginTests.Token(-1);
                 CommandRequest signIn = await SignInWhileARunDrainsTests.SignInRequestAsync(commands, "provide-auto-login", refreshToken: expired);
                 await ConcurrentPrefillTests.InvokeAsync(commands, signIn).WaitAsync(TimeSpan.FromSeconds(20));
                 return;

@@ -1,5 +1,4 @@
 using System.IdentityModel.Tokens.Jwt;
-using System.Text.RegularExpressions;
 using Spectre.Console.Testing;
 using SteamKit2;
 using SteamPrefill.Api;
@@ -206,7 +205,7 @@ public sealed class StoredLoginTests : IDisposable
         Assert.True(withoutFolder.Success, withoutFolder.Error);
     }
 
-    private static string Token(int days)
+    internal static string Token(int days)
         => new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(days)));
 
     private static void SaveLogin(string username, string? token)
@@ -227,14 +226,8 @@ public sealed class StoredLoginTests : IDisposable
 
     private static Queue<(string Type, string Id)> RecordChallenges(SocketCommandInterface commands)
     {
-        var challenges = new Queue<(string Type, string Id)>();
         var progress = new CallbackProgress();
-        progress.LogReceived += (_, message) =>
-        {
-            Match sent = PhoneApprovalCodeTests.ChallengeSent.Match(message);
-            if (!sent.Success) return;
-            lock (challenges) challenges.Enqueue((sent.Groups[1].Value, sent.Groups[2].Value));
-        };
+        Queue<(string Type, string Id)> challenges = PhoneApprovalCodeTests.RecordChallenges(progress);
         object auth = DaemonReliabilityTests.PrivateField(commands, "_authProvider").GetValue(commands)!;
         DaemonReliabilityTests.PrivateField(auth, "_progress").SetValue(auth, progress);
         return challenges;

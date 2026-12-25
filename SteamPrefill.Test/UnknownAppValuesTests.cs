@@ -83,6 +83,7 @@ public sealed class UnknownAppValuesTests
     }
 
     // Steam names the app that lends the depot as unknown, so nothing says how large that depot is.
+    // A run without another depot has nothing to download, and no answer of Steam is missing, so it skips the game.
     [Theory(Timeout = 60_000)]
     [InlineData(true)]
     [InlineData(false)]
@@ -114,9 +115,11 @@ public sealed class UnknownAppValuesTests
         AppStatus size = Assert.Single(await harness.Manager.GetSelectedAppsStatusAsync([NormalAppId]));
         AppCacheStatus check = Assert.Single((await harness.Manager.CheckCacheStatusAsync([], appIds: [NormalAppId],
             scope: [new CacheAppScope { AppId = NormalAppId, Authority = CacheAuthority.Empty }], version: 2)).Apps);
+        PrefillPage run = await GameNamesAndMissingAnswersTests.PrefillAsync(harness, NormalAppId);
 
         Assert.Equal(hasAnotherDepot ? (3L, null, false) : (0L, "size-failed", false), (size.DownloadSize, size.UnavailableReasonCode, size.IsUnsupportedOs));
         Assert.Equal(hasAnotherDepot ? (CacheOutcome.Outdated, null) : (CacheOutcome.Unknown, (CacheReason?)CacheReason.InspectionFailed), (check.Outcome, check.Reason));
+        Assert.Equal(("completed", hasAnotherDepot ? "completed" : "skipped", null), (run.Operation.State, Assert.Single(run.Items).Result, Assert.Single(run.Items).Reason));
     }
 
     private static async Task CheckDepotCaseAsync(

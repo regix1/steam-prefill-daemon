@@ -1,4 +1,3 @@
-using System.IdentityModel.Tokens.Jwt;
 using SteamPrefill.Api;
 using SteamPrefill.Settings;
 using Xunit;
@@ -73,8 +72,7 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         }
 
         // The expired token makes Log in ask for the account name, which happens before anything connects to Steam.
-        Load().SetCredentialsFromToken(SavedUser,
-            new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(-1))));
+        Load().SetCredentialsFromToken(SavedUser, StoredLoginTests.Token(-1));
         byte[] saved = File.ReadAllBytes(AccountPath);
 
         using var commands = new SocketCommandInterface(0);
