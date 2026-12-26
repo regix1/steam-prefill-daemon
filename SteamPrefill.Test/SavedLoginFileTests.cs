@@ -112,8 +112,8 @@ public sealed class SavedLoginFileTests : IDisposable
             }
             try
             {
-                await ConcurrentPrefillTests.InvokeAsync(commands, new CommandRequest { Id = "login", Type = "login" });
-                await ((Task)DaemonReliabilityTests.PrivateField(commands, "_loginTask").GetValue(commands)!).WaitAsync(TimeSpan.FromSeconds(20));
+                await SignInReasonInStatusTests.LogInAsync(commands);
+                await SignInReasonInStatusTests.SignInEndsAsync(commands);
             }
             finally
             {

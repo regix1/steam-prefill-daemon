@@ -1,6 +1,3 @@
-using SteamKit2.Authentication;
-using SteamPrefill.Api;
-
 #nullable enable annotations
 
 namespace SteamPrefill.Handlers.Steam

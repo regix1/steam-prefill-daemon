@@ -1,5 +1,3 @@
-using SteamPrefill.Api;
-
 #nullable enable annotations
 
 namespace SteamPrefill

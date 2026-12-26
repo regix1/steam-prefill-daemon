@@ -1,5 +1,4 @@
 using Spectre.Console.Testing;
-using SteamPrefill.Api;
 using SteamPrefill.Handlers;
 using SteamPrefill.Models;
 using SteamPrefill.Models.Exceptions;

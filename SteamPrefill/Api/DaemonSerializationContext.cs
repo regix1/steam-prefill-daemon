@@ -1,5 +1,3 @@
-using System.Text.Json.Serialization;
-
 #nullable enable annotations
 
 namespace SteamPrefill.Api;

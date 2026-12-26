@@ -1,6 +1,5 @@
 using System.Net;
 using Spectre.Console.Testing;
-using SteamKit2.CDN;
 using SteamPrefill.Handlers;
 using SteamPrefill.Handlers.Steam;
 using SteamPrefill.Models;

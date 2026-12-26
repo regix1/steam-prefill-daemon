@@ -1,6 +1,5 @@
 using SteamKit2;
 using SteamPrefill.Api;
-using SteamPrefill.Models;
 using Xunit;
 using static SteamPrefill.Test.ConcurrentPrefillTests;
 

@@ -1,5 +1,3 @@
-using SteamKit2.Authentication;
-
 namespace SteamPrefill.Api;
 
 /// <summary>

@@ -1,9 +1,7 @@
 using System.Net;
-using System.Net.Http;
 using Spectre.Console.Testing;
 using SteamKit2;
 using SteamKit2.CDN;
-using SteamPrefill.Api;
 using SteamPrefill.Handlers;
 using SteamPrefill.Handlers.Steam;
 using SteamPrefill.Models;

@@ -59,19 +59,13 @@ public class StaticAuthProvider : ISteamAuthProvider
 {
     private readonly string _username;
     private readonly string _password;
-    private readonly Func<Task<string>>? _twoFactorCallback;
-    private readonly Func<string, Task<string>>? _steamGuardCallback;
 
     public StaticAuthProvider(
         string username,
-        string password,
-        Func<Task<string>>? twoFactorCallback = null,
-        Func<string, Task<string>>? steamGuardCallback = null)
+        string password)
     {
         _username = username ?? throw new ArgumentNullException(nameof(username));
         _password = password ?? throw new ArgumentNullException(nameof(password));
-        _twoFactorCallback = twoFactorCallback;
-        _steamGuardCallback = steamGuardCallback;
     }
 
     public Task<string> GetUsernameAsync(CancellationToken cancellationToken = default)
@@ -81,18 +75,10 @@ public class StaticAuthProvider : ISteamAuthProvider
         => Task.FromResult(_password);
 
     public Task<string> GetSteamGuardCodeAsync(string email, CancellationToken cancellationToken = default)
-    {
-        if (_steamGuardCallback == null)
-            throw new InvalidOperationException("Steam Guard code required but no callback provided");
-        return _steamGuardCallback(email);
-    }
+        => throw new InvalidOperationException("Steam Guard code required, but this provider has none");
 
     public Task<string> GetTwoFactorCodeAsync(CancellationToken cancellationToken = default)
-    {
-        if (_twoFactorCallback == null)
-            throw new InvalidOperationException("Two-factor code required but no callback provided");
-        return _twoFactorCallback();
-    }
+        => throw new InvalidOperationException("Two-factor code required, but this provider has none");
 
     public Task GetDeviceConfirmationAsync(CancellationToken cancellationToken = default)
         => Task.CompletedTask; // Static provider can't prompt for device confirmation

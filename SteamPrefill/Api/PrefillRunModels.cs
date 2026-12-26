@@ -357,6 +357,12 @@ namespace SteamPrefill.Api
         /// The code of the last sign-out while signed out (auth-lost after a dropped connection), or null.
         /// </summary>
         public string? ErrorCode { get; init; }
+
+        /// <summary>
+        /// Why the last sign-in failed, for a client that missed the pushed reason: the same value as
+        /// <see cref="AuthStateData.ReasonCode"/>. Null once the next sign-in starts.
+        /// </summary>
+        public string? SignInFailure { get; init; }
     }
 
     /// <summary>

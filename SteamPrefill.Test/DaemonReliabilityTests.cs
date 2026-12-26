@@ -2610,12 +2610,10 @@ public sealed class DaemonReliabilityTests
 
         JsonElement push = await SavedLoginFileTests.ReadSignInPushAsync(async commands =>
         {
-            await InvokeAsync(commands, new CommandRequest { Id = "login", Type = "login" });
-            var auth = (SocketAuthProvider)PrivateField(commands, "_authProvider").GetValue(commands)!;
-            await ConcurrentPrefillTests.WaitUntilAsync(() => auth.CurrentChallengeId is not null);
-            var question = (TaskCompletionSource<EncryptedCredentialResponse>)PrivateField(auth, "_pendingCredential").GetValue(auth)!;
-            question.SetException(refusal!);
-            await ((Task)PrivateField(commands, "_loginTask").GetValue(commands)!).WaitAsync(TimeSpan.FromSeconds(20));
+            await SignInReasonInStatusTests.LogInAsync(commands);
+            await SignInReasonInStatusTests.FailTheQuestionAsync(
+                (SocketAuthProvider)PrivateField(commands, "_authProvider").GetValue(commands)!, refusal!);
+            await SignInReasonInStatusTests.SignInEndsAsync(commands);
         });
 
         Assert.Equal(("awaiting-login", "Steam sign-in did not complete. Sign in again.", "login-failed", reasonCode),

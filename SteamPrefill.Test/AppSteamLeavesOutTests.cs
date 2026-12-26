@@ -9,7 +9,6 @@ using SteamPrefill.Handlers;
 using SteamPrefill.Handlers.Steam;
 using SteamPrefill.Models;
 using SteamPrefill.Models.Exceptions;
-using SteamPrefill.Settings;
 using Xunit;
 using static SteamPrefill.Test.ConcurrentPrefillTests;
 

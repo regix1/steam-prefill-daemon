@@ -1,6 +1,5 @@
 using System.Reflection;
 using System.Text.Json;
-using SteamKit2;
 using SteamPrefill.Api;
 using SteamPrefill.Handlers.Steam;
 using SteamPrefill.Settings;

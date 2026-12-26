@@ -1,8 +1,5 @@
 #nullable enable
 
-using SteamPrefill.Models;
-using SteamPrefill.Models.Enums;
-
 namespace SteamPrefill.Api;
 
 /// <summary>

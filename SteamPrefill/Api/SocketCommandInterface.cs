@@ -1,8 +1,5 @@
 #nullable enable
 
-using System.Text.Json;
-using System.Threading;
-
 namespace SteamPrefill.Api;
 
 /// <summary>
@@ -43,6 +40,8 @@ public sealed class SocketCommandInterface : IDisposable
     // Why the daemon last signed out, kept while it stays signed out. Read and written under _lifecycle.
     private string? _signOutCode;
 
+    // Why the last sign-in failed, until the next one starts. Read and written under _lifecycle.
+    private string? _signInFailure;
 
     // Auto-login challenge storage
     private readonly Dictionary<string, AutoLoginChallengeData> _pendingAutoLoginChallenges = new();
@@ -219,8 +218,9 @@ public sealed class SocketCommandInterface : IDisposable
         var loginToken = cancellation.Token;
         _loginCts = cancellation;
         _isLoggingIn = true;
-        // The code described the sign-in that ended; while this one runs, no reader may act on it.
+        // Both described the sign-in that ended; while this one runs, no reader may act on them.
         _signOutCode = null;
+        _signInFailure = null;
         SteamPrefillApi? api = null;
         void Commit(Action save)
         {
@@ -264,17 +264,17 @@ public sealed class SocketCommandInterface : IDisposable
                         if (_isLoggingIn)
                         {
                             _signOutCode = SignOutCodeAfterUnfinishedSignIn(ex);
-                            _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login",
-                                "Steam sign-in did not complete. Sign in again.", FailedSignInPushCode(ex),
-                                ex switch
+                            _signInFailure = ex switch
+                            {
+                                LoginFileUnreadableException => LoginFileUnreadableException.ReasonCode,
+                                SteamKit2.Authentication.AuthenticationException
                                 {
-                                    LoginFileUnreadableException => LoginFileUnreadableException.ReasonCode,
-                                    SteamKit2.Authentication.AuthenticationException
-                                    {
-                                        Result: EResult.RateLimitExceeded or EResult.AccountLoginDeniedThrottle
-                                    } => "too-many-attempts",
-                                    _ => null
-                                });
+                                    Result: EResult.RateLimitExceeded or EResult.AccountLoginDeniedThrottle
+                                } => "too-many-attempts",
+                                _ => null
+                            };
+                            _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login",
+                                "Steam sign-in did not complete. Sign in again.", FailedSignInPushCode(ex), _signInFailure);
                         }
                         _isLoggingIn = false;
                     }
@@ -736,6 +736,7 @@ public sealed class SocketCommandInterface : IDisposable
                     Username = ready ? _api?.Username : null
                     ,
                     ErrorCode = ready ? null : _signOutCode,
+                    SignInFailure = _signInFailure,
                     ProtocolVersion = PrefillProtocol.Version,
                     Features = [.. PrefillProtocol.Features, "cacheStatusAppIds", "cacheStatusV2", "prefillMode", "addressProbe", "phoneApprovalCode"],
                     DaemonInstanceId = _protocol.DaemonInstanceId,

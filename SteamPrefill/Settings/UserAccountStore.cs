@@ -1,6 +1,5 @@
 ﻿using System.IdentityModel.Tokens.Jwt;
 using System.Security.Cryptography;
-using SteamPrefill.Api;
 
 #nullable enable annotations
 
