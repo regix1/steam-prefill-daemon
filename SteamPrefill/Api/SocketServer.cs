@@ -1,6 +1,7 @@
 #nullable enable
 
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace SteamPrefill.Api;
@@ -272,7 +273,10 @@ public sealed class SocketServer : IAsyncDisposable
                             // First command must be "auth" with correct secret
                             if (request.Type == "auth" && request.Parameters?.TryGetValue("secret", out var providedSecret) == true)
                             {
-                                if (providedSecret == _sharedSecret)
+                                // Constant-time compare to prevent timing-based secret enumeration.
+                                byte[] expectedBytes = Encoding.UTF8.GetBytes(_sharedSecret);
+                                byte[] providedBytes = Encoding.UTF8.GetBytes(providedSecret ?? string.Empty);
+                                if (CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes))
                                 {
                                     client.IsAuthenticated = true;
                                     _progress.OnLog(LogLevel.Info, $"Client {client.Id} authenticated successfully");
