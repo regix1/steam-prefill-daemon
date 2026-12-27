@@ -360,7 +360,7 @@ namespace SteamPrefill.Api
 
         /// <summary>
         /// Why the last sign-in failed, for a client that missed the pushed reason: the same value as
-        /// <see cref="AuthStateData.ReasonCode"/>. Null once the next sign-in starts.
+        /// <see cref="AuthStateData.ReasonCode"/>. Null after logout or once the next sign-in starts.
         /// </summary>
         public string? SignInFailure { get; init; }
     }
