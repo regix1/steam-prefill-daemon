@@ -247,7 +247,7 @@ namespace SteamPrefill.Settings
             {
                 return read();
             }
-            catch (Exception refused) when (refused is (IOException or UnauthorizedAccessException)
+            catch (Exception refused) when (refused is (IOException or UnauthorizedAccessException or InvalidOperationException)
                                             and not (FileNotFoundException or DirectoryNotFoundException))
             {
                 throw new LoginFileUnreadableException(refused);

@@ -67,6 +67,42 @@ public sealed class SignInReasonInStatusTests : IDisposable
             $"the status answer of a new sign-in still names the failure of the one before it: {next.GetRawText()}");
     }
 
+    [Fact(Timeout = 60_000)]
+    public async Task LogoutClearsTheSignInFailureFromTheStatusAnswerAsync()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var commands = new SocketCommandInterface(0);
+        SavedLoginOutlivesRefusedReadsTests.Load().SetCredentialsFromToken("saved-user", "saved-token");
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            await LogInAsync(commands);
+            await SignInEndsAsync(commands);
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+
+        JsonElement failed = await ReadStatusAsync(commands);
+        Assert.False(failed.GetProperty("isLoggingIn").GetBoolean());
+        Assert.Equal("login-file-unreadable", SavedLoginFileTests.Text(failed, "signInFailure"));
+
+        CommandResponse logout = await ConcurrentPrefillTests.InvokeAsync(
+            commands,
+            new CommandRequest { Id = "logout", Type = "logout" });
+        Assert.True(logout.Success, logout.Error);
+
+        JsonElement afterLogout = await ReadStatusAsync(commands);
+        Assert.Null(SavedLoginFileTests.Text(afterLogout, "signInFailure"));
+        Assert.False(NamesReason(afterLogout, "login-file-unreadable"),
+            $"the status answer after logout still names the earlier sign-in failure: {afterLogout.GetRawText()}");
+    }
+
     internal static Task LogInAsync(SocketCommandInterface commands) =>
         ConcurrentPrefillTests.InvokeAsync(commands, new CommandRequest { Id = "login", Type = "login" });
 

@@ -4,6 +4,7 @@ using Spectre.Console.Testing;
 using SteamKit2;
 using SteamPrefill.Api;
 using SteamPrefill.Handlers.Steam;
+using SteamPrefill.Models.Exceptions;
 using SteamPrefill.Settings;
 using Xunit;
 
@@ -91,5 +92,25 @@ public sealed class SavedLoginRefusalTests : IDisposable
 
         Assert.Equal(errorCode, SavedLoginFileTests.Text(push, "errorCode"));
         Assert.False(push.TryGetProperty("reasonCode", out _), $"the push names a reason: {push}");
+    }
+
+    [Fact(Timeout = 60_000)]
+    public void DamagedKeyFileThatOpensForReadingOnly_ThrowsLoginFileUnreadableAndKeepsAccountFile()
+    {
+        UserAccountStore store = UserAccountStore.LoadFromFile(save => save());
+        store.SetCredentialsFromToken("saved-user", "saved-token");
+        byte[] savedAccount = File.ReadAllBytes(_accountPath);
+        File.WriteAllText(_keyPath, "broken");
+
+        LoginFileUnreadableException failure;
+        using (new FileStream(_keyPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            failure = Assert.Throws<LoginFileUnreadableException>(
+                () => UserAccountStore.LoadFromFile(save => save()));
+        }
+
+        Assert.IsType<InvalidOperationException>(failure.InnerException);
+        Assert.True(savedAccount.AsSpan().SequenceEqual(File.ReadAllBytes(_accountPath)),
+            "the saved account file changed when the damaged key file could not be replaced");
     }
 }

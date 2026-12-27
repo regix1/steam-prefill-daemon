@@ -40,7 +40,7 @@ public sealed class SocketCommandInterface : IDisposable
     // Why the daemon last signed out, kept while it stays signed out. Read and written under _lifecycle.
     private string? _signOutCode;
 
-    // Why the last sign-in failed, until the next one starts. Read and written under _lifecycle.
+    // Why the last sign-in failed, until the next one starts or logout clears it. Read and written under _lifecycle.
     private string? _signInFailure;
 
     // Auto-login challenge storage
@@ -366,6 +366,7 @@ public sealed class SocketCommandInterface : IDisposable
             if (erase)
             {
                 _signOutCode = null;
+                _signInFailure = null;
             }
             else if (onlyLogin)
             {
