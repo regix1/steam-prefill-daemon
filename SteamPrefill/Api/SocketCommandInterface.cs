@@ -62,6 +62,9 @@ public sealed class SocketCommandInterface : IDisposable
         "provide-auto-login"
     };
 
+    // Above the 5 seconds a sent login renewal may take, below the 7 seconds LANCache Manager waits.
+    private static readonly TimeSpan StopLimit = TimeSpan.FromSeconds(6);
+
     public SocketCommandInterface(string socketPath)
         : this(socketPath, TimeProvider.System)
     {
@@ -116,10 +119,31 @@ public sealed class SocketCommandInterface : IDisposable
     /// </summary>
     public async Task StopAsync()
     {
-        _cts.Cancel();
-        await EndSessionAsync(false);
-        await _socketServer.StopAsync();
+        Task cancel = _cts.CancelAsync();
+        // EndSessionAsync can block the calling thread during session disconnect, so start it on the pool.
+        Task session = Task.Run(() => EndSessionAsync(false));
+        Task server = Task.Run(_socketServer.StopAsync);
+        bool timedOut = false;
+        try
+        {
+            await Task.WhenAll(cancel, session, server).WaitAsync(StopLimit);
+        }
+        catch (TimeoutException)
+        {
+            timedOut = true;
+            _progress.OnLog(LogLevel.Warning, "Stop did not finish before the drain timeout");
+        }
+
         _progress.OnLog(LogLevel.Info, "Socket command interface stopped");
+
+        if (timedOut)
+        {
+            // The process ends now; skip Dispose so it does not block on or free resources held by the running drain.
+            lock (_lifecycle)
+            {
+                _disposed = true;
+            }
+        }
     }
 
     private async Task<CommandResponse> HandleCommandAsync(CommandRequest request, CancellationToken cancellationToken)
@@ -1403,7 +1427,7 @@ public sealed class SocketCommandInterface : IDisposable
         catch (Exception ex) { FileLogger.LogException("Auth state publication failed", ex); }
         lock (_lifecycle)
         {
-            if (generation != _loginGeneration || (status == "logged-in") != _isLoggedIn) return;
+            if (_cts.IsCancellationRequested || generation != _loginGeneration || (status == "logged-in") != _isLoggedIn) return;
         }
         await BroadcastStatusAsync(status, message, errorCode, reasonCode);
     }

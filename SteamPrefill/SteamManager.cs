@@ -609,17 +609,21 @@
             _ansiConsole.LogMarkupLine($"Selected {Magenta(selectedAppIds.Count)} apps to prefill!  ");
         }
 
-        public List<uint> LoadPreviouslySelectedApps()
+        public List<uint> LoadPreviouslySelectedApps() => LoadPreviouslySelectedApps(AppConfig.UserSelectedAppsPath);
+
+        internal List<uint> LoadPreviouslySelectedApps(string path)
         {
             string json;
             lock (SelectedAppsLock)
             {
-                if (!File.Exists(AppConfig.UserSelectedAppsPath))
+                try
+                {
+                    json = File.ReadAllText(path);
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
                 {
                     return new List<uint>();
                 }
-
-                json = File.ReadAllText(AppConfig.UserSelectedAppsPath);
             }
 
             return JsonSerializer.Deserialize(json, SerializationContext.Default.ListUInt32);

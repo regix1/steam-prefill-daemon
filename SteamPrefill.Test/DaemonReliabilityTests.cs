@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -2861,6 +2862,145 @@ public sealed class DaemonReliabilityTests
         }
 
         Assert.True(readsResult);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task StopAndDisposeWithHeldPrefillAndCommand_FinishWithinLimitAsync()
+    {
+        int port = GetFreeTcpPort();
+        var commands = new SocketCommandInterface(port);
+        var prefillOperation = (OwnedOperationCoordinator)PrivateField(commands, "_prefillOperation").GetValue(commands)!;
+        var socketServer = (SocketServer)PrivateField(commands, "_socketServer").GetValue(commands)!;
+        var prefillStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePrefill = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commandStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCommand = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        socketServer.OnCommand = async (request, _) =>
+        {
+            if (request.Type == "status")
+            {
+                return new CommandResponse { Id = request.Id, Success = true, CompletedAt = DateTime.UtcNow };
+            }
+
+            commandStarted.TrySetResult();
+            await releaseCommand.Task;
+            return new CommandResponse { Id = request.Id, Success = true, CompletedAt = DateTime.UtcNow };
+        };
+
+        try
+        {
+            await prefillOperation.StartAsync(async _ =>
+            {
+                prefillStarted.TrySetResult();
+                await releasePrefill.Task;
+            });
+            await prefillStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            await commands.StartAsync();
+            using TcpClient client = await ConnectAndSyncAsync(port);
+            await WriteRequestAsync(client.GetStream(), new CommandRequest { Id = "held-1", Type = "held" });
+            await commandStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Stopwatch elapsed = Stopwatch.StartNew();
+            Task stopAndDispose = Task.Run(async () =>
+            {
+                await commands.StopAsync();
+                commands.Dispose();
+            });
+            await stopAndDispose.WaitAsync(TimeSpan.FromSeconds(10));
+            elapsed.Stop();
+
+            Assert.True(elapsed.Elapsed >= TimeSpan.FromSeconds(5) && elapsed.Elapsed <= TimeSpan.FromSeconds(7),
+                $"StopAsync and Dispose took {elapsed.Elapsed.TotalSeconds:F2}s with held work.");
+        }
+        finally
+        {
+            releasePrefill.TrySetResult();
+            releaseCommand.TrySetResult();
+            commands.Dispose();
+        }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task StopWhileSignedIn_PushesNoAuthStateAsync()
+    {
+        int port = GetFreeTcpPort();
+        using var session = new Steam3Session(new TestConsole());
+        PrivateField(session, "_isAuthenticated").SetValue(session, true);
+        using var commands = new SocketCommandInterface(port);
+        using var api = CreateApiOverSession(session);
+        PrivateField(api, "_isInitialized").SetValue(api, true);
+        PrivateField(commands, "_api").SetValue(commands, api);
+        await commands.StartAsync();
+        using TcpClient client = await ConnectAndSyncAsync(port);
+
+        await commands.StopAsync();
+
+        List<string?> authStates = await ReadAuthStatesUntilClosedAsync(client.GetStream());
+        Assert.Empty(authStates);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task StopWhileSigningIn_PushesNoAuthStateAsync()
+    {
+        using var emptyConfig = new SavedLoginOutlivesRefusedReadsTests();
+        int port = GetFreeTcpPort();
+        using var commands = new SocketCommandInterface(port);
+        var auth = (SocketAuthProvider)PrivateField(commands, "_authProvider").GetValue(commands)!;
+        await commands.StartAsync();
+        using TcpClient client = await ConnectAndSyncAsync(port);
+        await SignInReasonInStatusTests.LogInAsync(commands);
+        await ConcurrentPrefillTests.WaitUntilAsync(() => auth.CurrentChallengeId is not null);
+
+        await commands.StopAsync();
+
+        List<string?> authStates = await ReadAuthStatesUntilClosedAsync(client.GetStream());
+        Assert.Empty(authStates);
+    }
+
+    [Theory(Timeout = 30_000)]
+    [InlineData("shutdown")]
+    [InlineData("logout")]
+    public async Task ShutdownAndLogout_StillPushAwaitingLoginAsync(string commandType)
+    {
+        using var emptyConfig = new SavedLoginOutlivesRefusedReadsTests();
+        int port = GetFreeTcpPort();
+        using var commands = new SocketCommandInterface(port);
+        await commands.StartAsync();
+        using TcpClient client = await ConnectAndSyncAsync(port);
+
+        CommandResponse response = await InvokeAsync(commands, new CommandRequest { Id = commandType, Type = commandType });
+        Assert.True(response.Success, response.Error);
+
+        SocketEvent<AuthStateData> frame = await ReadAuthStateAsync(client.GetStream()).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("auth-state", frame.Type);
+        Assert.Equal("awaiting-login", frame.Data!.State);
+    }
+
+    private static async Task<List<string?>> ReadAuthStatesUntilClosedAsync(NetworkStream stream)
+    {
+        var states = new List<string?>();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (true)
+        {
+            byte[] frame;
+            try
+            {
+                frame = await ReadFrameBytesAsync(stream).WaitAsync(limit.Token);
+            }
+            catch (Exception ex) when (ex is EndOfStreamException or IOException)
+            {
+                return states;
+            }
+
+            using JsonDocument document = JsonDocument.Parse(frame);
+            if (SavedLoginFileTests.Text(document.RootElement, "type") == "auth-state")
+            {
+                JsonElement authState = document.RootElement.GetProperty("data");
+                states.Add(SavedLoginFileTests.Text(authState, "state"));
+            }
+        }
     }
 
     [Fact]

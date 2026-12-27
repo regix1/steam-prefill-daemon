@@ -75,6 +75,38 @@ public sealed class SelectedAppsFileTests
         }
     }
 
+    // A folder linked to itself makes every read below it fail with an IOException instead of missing-file errors.
+    [Fact]
+    public void SavedPickListInARefusedFolder_FailsWithIOException()
+    {
+        if (System.OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string folder = Path.Combine(Path.GetTempPath(), "steam-refused-selected-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateSymbolicLink(folder, folder);
+        try
+        {
+            IOException refused = Assert.ThrowsAny<IOException>(() =>
+                CreateManager().LoadPreviouslySelectedApps(Path.Combine(folder, "selectedAppsToPrefill.json")));
+            Assert.False(refused is FileNotFoundException or DirectoryNotFoundException,
+                $"Expected a non-missing IOException, got {refused.GetType().Name}: {refused.Message}");
+        }
+        finally
+        {
+            File.Delete(folder);
+        }
+    }
+
+    [Fact]
+    public void SavedPickListInAMissingFolder_ReturnsEmptyList()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "steam-missing-selected-" + Guid.NewGuid().ToString("N"));
+        List<uint> selected = CreateManager().LoadPreviouslySelectedApps(Path.Combine(folder, "selectedAppsToPrefill.json"));
+        Assert.Empty(selected);
+    }
+
     // Saving and reading the selection use only the console and the fixed file path.
     private static SteamManager CreateManager()
     {
