@@ -4,6 +4,9 @@ namespace SteamPrefill
 {
     public static class Program
     {
+        // Held for the process lifetime so SIGTERM stays handled while the runtime exits.
+        private static PosixSignalRegistration? _stopSignal;
+
         public static async Task<int> Main()
         {
             try
@@ -44,11 +47,11 @@ namespace SteamPrefill
                 };
 
                 // Docker stops a container with this signal. Without a handler the process ends at once.
-                using PosixSignalRegistration stopSignal = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+                Interlocked.Exchange(ref _stopSignal, PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
                 {
                     context.Cancel = true;
                     try { cts.Cancel(); } catch (ObjectDisposedException) { }
-                });
+                }))?.Dispose();
 
                 // Optional self-shutdown timer. When PREFILL_MAX_LIFETIME_SECONDS is set and > 0, the daemon
                 // cancels its host token after that many seconds, triggering a clean shutdown (process exits 0,

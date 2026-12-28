@@ -30,7 +30,7 @@ public sealed class ShutdownCancelHandlerTests
             $"Expected {calls.Count} guarded .Cancel() call(s) in {relativePath}, found {guarded.Count}; unguarded: {string.Join(", ", unguardedLines)}");
     }
 
-    private static string FindSourceFile(string relativePath)
+    internal static string FindSourceFile(string relativePath)
     {
         for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
         {
