@@ -32,7 +32,7 @@ public sealed class SocketCommandInterface : IDisposable
     private readonly object _lifecycle = new();
     private Task _statusPublication = Task.CompletedTask;
     private bool _isLoggingIn;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     // All generation changes and credential commits share the lifecycle gate.
     private long _loginGeneration;
@@ -139,10 +139,7 @@ public sealed class SocketCommandInterface : IDisposable
         if (timedOut)
         {
             // The process ends now; skip Dispose so it does not block on or free resources held by the running drain.
-            lock (_lifecycle)
-            {
-                _disposed = true;
-            }
+            _disposed = true;
         }
     }
 
@@ -746,6 +743,7 @@ public sealed class SocketCommandInterface : IDisposable
     {
         lock (_lifecycle)
         {
+            _cts.Token.ThrowIfCancellationRequested();
             PruneRuns();
             var ready = _api?.IsInitialized == true;
             return new CommandResponse
@@ -1440,6 +1438,7 @@ public sealed class SocketCommandInterface : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
         lock (_lifecycle)
         {
             if (_disposed) return;
