@@ -118,7 +118,7 @@ public sealed class SavedLoginFileTests : IDisposable
     }
 
     // When Steam refuses a saved login (no sent login) and saving the cleared store fails because storage.key
-    // cannot be read, Steam3Session.cs:527 throws the save failure raw rather than LoginFileUnreadableException,
+    // cannot be read, the save failure is thrown raw rather than as LoginFileUnreadableException,
     // so the pushed sign-in failure must carry no reasonCode.
     [Fact(Timeout = 60_000)]
     public async Task ARefusedSaveAtLogonPushesNoReadReasonAsync()
