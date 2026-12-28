@@ -150,14 +150,14 @@ may transfer disjoint apps concurrently. It never creates another account
 session or container for a schedule.
 
 `PREFILL_MAX_RUNS` defaults to `4` and accepts `1` through `16`.
-`PREFILL_MAX_REQUESTS` defaults to `30` and independently caps all content
+`PREFILL_MAX_REQUESTS` defaults to `128` and independently caps all content
 requests in the process. The existing `--max-threads` option remains
 authoritative when supplied. These values are read at startup, so a change
 requires a restart. Use a run limit of `1` as the conservative fallback.
 
-Managers that do not negotiate the complete protocol-v2 feature set use the
-legacy exclusive single-run behavior. Existing selection, status, and cancel
-commands remain available during mixed-version rollout.
+Prefill requests without protocol version 2 are refused with
+`daemon-outdated`. Existing selection, status, and cancel commands remain
+available during mixed-version rollout.
 
 Steam cache-status clients can also negotiate the Steam-local
 `cacheStatusAppIds` feature. A manager that sees this feature sends requested
