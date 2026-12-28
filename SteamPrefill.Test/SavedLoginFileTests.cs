@@ -69,16 +69,14 @@ public sealed class SavedLoginFileTests : IDisposable
     public enum Refused
     {
         FolderAtTheRead,
-        KeyAtTheRead,
-        KeyAtTheSave
+        KeyAtTheRead
     }
 
-    // Signing in again cures a lost login, and only a readable Config folder cures this, so the manager is told which one
-    // it is.  A plain-text login is read and then saved encrypted, and there the refused key stops only the save.
+    // Signing in again cures a lost login, and only a readable Config folder or key cures this, so the manager is told
+    // which one it is.
     [Theory(Timeout = 60_000)]
     [InlineData(Refused.FolderAtTheRead, "login-file-unreadable")]
     [InlineData(Refused.KeyAtTheRead, "login-file-unreadable")]
-    [InlineData(Refused.KeyAtTheSave, null)]
     public async Task AFailedSignInNamesALoginThatCannotBeReadAndNoFailedSaveAsync(Refused refused, string? reasonCode)
     {
         if (OperatingSystem.IsWindows())
@@ -87,16 +85,7 @@ public sealed class SavedLoginFileTests : IDisposable
         }
 
         string keyPath = TokenStorageEncryption.KeyFilePath;
-        if (refused == Refused.KeyAtTheSave)
-        {
-            using var plain = new MemoryStream();
-            ProtoBuf.Serializer.Serialize(plain, SavedLoginOutlivesRefusedReadsTests.Load());
-            File.WriteAllBytes(AccountPath, plain.ToArray());
-        }
-        else
-        {
-            SavedLoginOutlivesRefusedReadsTests.Load().SetCredentialsFromToken("saved-user", "saved-token");
-        }
+        SavedLoginOutlivesRefusedReadsTests.Load().SetCredentialsFromToken("saved-user", "saved-token");
 
         JsonElement push = await ReadSignInPushAsync(async commands =>
         {
@@ -126,6 +115,87 @@ public sealed class SavedLoginFileTests : IDisposable
 
         Assert.Equal(("awaiting-login", "Steam sign-in did not complete. Sign in again.", "auth-lost", reasonCode),
             (Text(push, "state"), Text(push, "message"), Text(push, "errorCode"), Text(push, "reasonCode")));
+    }
+
+    // When Steam refuses a saved login (no sent login) and saving the cleared store fails because storage.key
+    // cannot be read, Steam3Session.cs:527 throws the save failure raw rather than LoginFileUnreadableException,
+    // so the pushed sign-in failure must carry no reasonCode.
+    [Fact(Timeout = 60_000)]
+    public async Task ARefusedSaveAtLogonPushesNoReadReasonAsync()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string keyPath = TokenStorageEncryption.KeyFilePath;
+        SavedLoginOutlivesRefusedReadsTests.Load().SetCredentialsFromToken("saved-user", "saved-token");
+        using var session = new Steam3Session(new TestConsole(), new StaticAuthProvider("test", "test"));
+
+        Exception? saveFailure;
+        File.Delete(keyPath);
+        File.CreateSymbolicLink(keyPath, keyPath);
+        try
+        {
+            saveFailure = await DaemonReliabilityTests.RunLoginWithLogonResultsAsync(
+                session, disconnectAfterRefusal: false, EResult.Revoked);
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
+        File.Delete(AccountPath);
+
+        Assert.NotNull(saveFailure);
+        JsonElement push = await ReadSignInPushAsync(async commands =>
+        {
+            await SignInReasonInStatusTests.LogInAsync(commands);
+            await SignInReasonInStatusTests.FailTheQuestionAsync(
+                (SocketAuthProvider)DaemonReliabilityTests.PrivateField(commands, "_authProvider").GetValue(commands)!,
+                saveFailure!);
+            await SignInReasonInStatusTests.SignInEndsAsync(commands);
+        });
+
+        Assert.Equal(("awaiting-login", "Steam sign-in did not complete. Sign in again.", "auth-lost", null),
+            (Text(push, "state"), Text(push, "message"), Text(push, "errorCode"), Text(push, "reasonCode")));
+        Assert.False(push.TryGetProperty("reasonCode", out _), $"the push names a reason: {push}");
+    }
+
+    [Fact]
+    public void LegacyPlainLoginLoadsWhenEncryptionKeyCannotBeRead()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string token = StoredLoginTests.Token(30);
+        UserAccountStore seed = SavedLoginOutlivesRefusedReadsTests.Load();
+        seed.CurrentUsername = "saved-user";
+        seed.AccessToken = token;
+        byte[] plainBytes;
+        using (var plain = new MemoryStream())
+        {
+            ProtoBuf.Serializer.Serialize(plain, seed);
+            plainBytes = plain.ToArray();
+        }
+        File.WriteAllBytes(AccountPath, plainBytes);
+
+        string keyPath = TokenStorageEncryption.KeyFilePath;
+        File.Delete(keyPath);
+        File.CreateSymbolicLink(keyPath, keyPath);
+        try
+        {
+            UserAccountStore loaded = SavedLoginOutlivesRefusedReadsTests.Load();
+            Assert.Equal("saved-user", loaded.CurrentUsername);
+            Assert.Equal(token, loaded.AccessToken);
+            Assert.True(loaded.AccessTokenIsValid());
+            Assert.Equal(plainBytes, File.ReadAllBytes(AccountPath));
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
     }
 
     /// <returns>The value the push holds under the name, or null when it holds nothing under it.</returns>

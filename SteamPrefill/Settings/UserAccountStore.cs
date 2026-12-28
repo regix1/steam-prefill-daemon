@@ -233,7 +233,14 @@ namespace SteamPrefill.Settings
             if (needsMigration)
             {
                 AnsiConsole.MarkupLine("Migrating account credentials to encrypted storage...");
-                userAccountStore.Save();
+                try
+                {
+                    userAccountStore.Save();
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    AnsiConsole.MarkupLine($"Warning - failed to save migrated account credentials : {ex.Message.EscapeMarkup()}");
+                }
             }
 
             return userAccountStore;
