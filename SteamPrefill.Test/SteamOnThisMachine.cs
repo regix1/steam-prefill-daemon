@@ -1,7 +1,6 @@
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using SteamKit2;
 using SteamKit2.Internal;
@@ -141,15 +140,7 @@ internal sealed class SteamOnThisMachine : IAsyncDisposable
 
     // SteamKit builds these answers only from a packet, so their values are set directly.
     private static void Post<T>(SteamClient client, AsyncJob job, EResult result, T body) where T : ProtoBuf.IExtensible, new()
-    {
-        var answer = (SteamUnifiedMessages.ServiceMethodResponse<T>)RuntimeHelpers.GetUninitializedObject(typeof(SteamUnifiedMessages.ServiceMethodResponse<T>));
-        SetValue(answer, nameof(answer.Result), result);
-        SetValue(answer, nameof(answer.Body), body);
-        AppSteamLeavesOutTests.PostCallback(client, job.JobID, answer);
-    }
-
-    private static void SetValue<T>(object answer, string property, T value)
-        => answer.GetType().GetField($"<{property}>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(answer, value);
+        => AppSteamLeavesOutTests.PostCallback(client, job.JobID, PrefillCatalogAndMissingAppTests.CreateServiceMethodResponse(body, result));
 
     private static RSAParameters CreatePasswordKey()
     {

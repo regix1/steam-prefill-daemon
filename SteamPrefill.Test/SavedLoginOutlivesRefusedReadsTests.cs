@@ -186,11 +186,14 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         Directory.Move(Folder + ".moved", Folder);
     }
 
-    internal static void RefuseKey()
+    internal static void RefuseKey() => RefuseFile(KeyPath);
+
+    // A link to itself stands in the file's place, and the real file beside it.
+    internal static void RefuseFile(string path)
     {
-        File.Move(KeyPath, KeyPath + ".moved");
-        File.CreateSymbolicLink(KeyPath, KeyPath);
-        AssertRefused(KeyPath);
+        File.Move(path, path + ".moved");
+        File.CreateSymbolicLink(path, path);
+        AssertRefused(path);
     }
 
     // The link stands for the key file, so a daemon that deleted the link deleted the key.

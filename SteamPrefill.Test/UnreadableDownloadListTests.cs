@@ -28,7 +28,7 @@ public sealed class UnreadableDownloadListTests
         using var emptyConfig = new SavedLoginOutlivesRefusedReadsTests();
         string path = AppConfig.SuccessfullyDownloadedDepotsPath;
         File.WriteAllText(path, "{\"101\":[1]}");
-        RefuseTheList(path);
+        SavedLoginOutlivesRefusedReadsTests.RefuseFile(path);
         using var session = new Steam3Session(new TestConsole());
 
         _ = new SteamManager(new TestConsole(), new DownloadArguments(), session);
@@ -54,7 +54,7 @@ public sealed class UnreadableDownloadListTests
             .SetValue(handler, new ApiConsoleAdapter(new StaticAuthProvider("test", "test"), NullProgress.Instance));
         File.WriteAllText(path, "{\"101\":[1]}");
         byte[] before = File.ReadAllBytes(path);
-        RefuseTheList(path);
+        SavedLoginOutlivesRefusedReadsTests.RefuseFile(path);
 
         StatusData status = await harness.StatusAsync();
         CommandRequest[] runs = [harness.PrefillRequest(status, 5200), harness.PrefillRequest(status, 5300)];
@@ -95,12 +95,6 @@ public sealed class UnreadableDownloadListTests
         Assert.Equal([101U, 5201U], list.Keys.Order());
         Assert.Equal([1UL], list[101]);
         Assert.Equal([small.Depots[0].ManifestId!.Value], list[5201]);
-    }
-
-    private static void RefuseTheList(string path)
-    {
-        File.Move(path, path + ".moved");
-        File.CreateSymbolicLink(path, path);
     }
 
     // The link stands for the list, so a daemon that replaced the link replaced the list.
