@@ -165,23 +165,90 @@ public sealed class SignInAfterALostSessionTests : IDisposable
 
         CommandResponse answer = await ConcurrentPrefillTests.InvokeAsync(commands, new CommandRequest { Id = "games", Type = "get-owned-games" });
 
-        Assert.False(answer.Success);
-        Assert.Equal(!stopping, answer.RequiresLogin);
         if (stopping)
         {
-            Assert.Equal("The prefill daemon could not complete the request. Try again.", answer.Error);
+            AssertTheStopIsTheReason(answer);
+            return;
         }
+        Assert.False(answer.Success);
+        Assert.True(answer.RequiresLogin);
+    }
+
+    // The stop begins and closes the session after the command has looked at the stop. A lock that the command needs for
+    // its next look at the session holds that moment: the check of every command, and the look of its own handler.
+    [Theory(Timeout = 60_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACommandThatTheStopOvertakesAsksForNoSignInAsync(bool atTheCheck)
+    {
+        using var commands = new SocketCommandInterface(0);
+        Steam3Session session = SignIn(commands);
+        bool logged = false;
+        DaemonReliabilityTests.PrivateField(commands, "_progress").SetValue(commands,
+            new SocketCommandInterface.SocketProgress(logWriter: _ => Volatile.Write(ref logged, true)));
+        object held = atTheCheck
+            ? DaemonReliabilityTests.PrivateField(session, "_sessionLock").GetValue(session)!
+            : DaemonReliabilityTests.PrivateField(commands, "_lifecycle").GetValue(commands)!;
+        var answered = new TaskCompletionSource<Task<CommandResponse>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // A thread of its own shows when it waits for the lock.
+        var sender = new Thread(() => answered.SetResult(
+            ConcurrentPrefillTests.InvokeAsync(commands, new CommandRequest { Id = "games", Type = "get-owned-games" })));
+        bool waited;
+        Task stop;
+        lock (held)
+        {
+            sender.Start();
+            // The command writes its log line before its first look at the stop.
+            waited = SpinWait.SpinUntil(
+                () => Volatile.Read(ref logged) && sender.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), ConnectedDaemon.Limit);
+            stop = commands.StopAsync();
+            DaemonReliabilityTests.PrivateField(session, "_isAuthenticated").SetValue(session, false);
+        }
+        CommandResponse answer = await await answered.Task.WaitAsync(ConnectedDaemon.Limit);
+        await stop;
+
+        Assert.True(waited, "the command never waited for the lock, so this proves nothing");
+        AssertTheStopIsTheReason(answer);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task ASavedLoginWhoseSignInTheStopEndsAsksForNoOtherSignInAsync()
+    {
+        var logonAnswered = new TaskCompletionSource<SteamKit2.EResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var steam = new SteamOnThisMachine { CheckLogonAsync = () => logonAnswered.Task };
+        using var commands = new SocketCommandInterface(0);
+        _ = steam.AnswerNextSignIn(commands);
+        Task<CommandResponse> signIn = ConcurrentPrefillTests.InvokeAsync(commands,
+            await SignInWhileARunDrainsTests.SignInRequestAsync(commands, "provide-auto-login", "saved-user", _token));
+        await ConcurrentPrefillTests.WaitUntilAsync(() => !steam.Logons.IsEmpty);
+
+        await commands.StopAsync();
+
+        AssertTheStopIsTheReason(await signIn.WaitAsync(ConnectedDaemon.Limit));
+    }
+
+    private static void AssertTheStopIsTheReason(CommandResponse answer)
+    {
+        Assert.False(answer.Success);
+        Assert.False(answer.RequiresLogin, $"the stop asked for a sign-in: {answer.Error ?? answer.Message}");
+        Assert.Equal("The prefill daemon could not complete the request. Try again.", answer.Error);
+    }
+
+    private static Steam3Session SignIn(SocketCommandInterface commands)
+    {
+        var session = new Steam3Session(new TestConsole());
+        DaemonReliabilityTests.PrivateField(session, "_isAuthenticated").SetValue(session, true);
+        SteamPrefillApi api = DaemonReliabilityTests.CreateApiOverSession(session);
+        DaemonReliabilityTests.PrivateField(api, "_isInitialized").SetValue(api, true);
+        DaemonReliabilityTests.PrivateField(commands, "_api").SetValue(commands, api);
+        return session;
     }
 
     // A signed-in daemon whose run does not end by itself. It ends after a while in case the test fails before that.
     private async Task<ConnectedDaemon> StartWithAStuckRunAsync()
     {
         ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
-        var session = new Steam3Session(new TestConsole());
-        DaemonReliabilityTests.PrivateField(session, "_isAuthenticated").SetValue(session, true);
-        SteamPrefillApi api = DaemonReliabilityTests.CreateApiOverSession(session);
-        DaemonReliabilityTests.PrivateField(api, "_isInitialized").SetValue(api, true);
-        DaemonReliabilityTests.PrivateField(daemon.Commands, "_api").SetValue(daemon.Commands, api);
+        SignIn(daemon.Commands);
         await Runs(daemon).StartAsync(_ => _runEnds.Task.WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.True(ConnectedDaemon.Flag(await daemon.StatusAsync(), "isLoggedIn"));
         return daemon;

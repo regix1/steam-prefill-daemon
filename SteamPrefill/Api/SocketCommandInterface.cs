@@ -167,19 +167,25 @@ public sealed class SocketCommandInterface : IDisposable
     private async Task<CommandResponse> HandleCommandAsync(CommandRequest request, CancellationToken cancellationToken)
     {
         _progress.OnLog(LogLevel.Info, $"Processing command: {request.Type} (ID: {request.Id})");
+        // No new work begins once the daemon stops.
+        if (_cts.IsCancellationRequested && !PreLoginCommands.Contains(request.Type)) return CouldNotComplete(request);
 
-        // A stop closes the session first, which is no reason to ask a person to sign in.
-        if (_cts.IsCancellationRequested && !PreLoginCommands.Contains(request.Type))
-        {
-            return new CommandResponse
-            {
-                Id = request.Id,
-                Success = false,
-                Error = "The prefill daemon could not complete the request. Try again.",
-                CompletedAt = DateTime.UtcNow
-            };
-        }
+        CommandResponse answer = await AnswerCommandAsync(request, cancellationToken);
+        // A stop closes the session, which is no reason to ask a person to sign in. It is marked before the session closes,
+        // so it is seen here whenever a command found the session closed by it.
+        return answer.RequiresLogin && _cts.IsCancellationRequested ? CouldNotComplete(request) : answer;
+    }
 
+    private static CommandResponse CouldNotComplete(CommandRequest request) => new()
+    {
+        Id = request.Id,
+        Success = false,
+        Error = "The prefill daemon could not complete the request. Try again.",
+        CompletedAt = DateTime.UtcNow
+    };
+
+    private async Task<CommandResponse> AnswerCommandAsync(CommandRequest request, CancellationToken cancellationToken)
+    {
         // Security check: Reject non-login commands if not authenticated
         if (!_isLoggedIn && !PreLoginCommands.Contains(request.Type))
         {
@@ -216,13 +222,7 @@ public sealed class SocketCommandInterface : IDisposable
                 "get-selected-apps-status" => await HandleGetSelectedAppsStatusAsync(request, cancellationToken),
                 "check-cache-status" => await HandleCheckCacheStatusAsync(request, cancellationToken),
                 "shutdown" => await HandleShutdownAsync(request, cancellationToken),
-                _ => new CommandResponse
-                {
-                    Id = request.Id,
-                    Success = false,
-                    Error = "The prefill daemon could not complete the request. Try again.",
-                    CompletedAt = DateTime.UtcNow
-                }
+                _ => CouldNotComplete(request)
             };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

@@ -6,6 +6,7 @@ using SteamKit2;
 using SteamKit2.Internal;
 using SteamPrefill.Api;
 using SteamPrefill.Handlers.Steam;
+using SteamPrefill.Settings;
 
 namespace SteamPrefill.Test;
 
@@ -71,8 +72,9 @@ internal sealed class SteamOnThisMachine : IAsyncDisposable
         var client = (SteamClient)DaemonReliabilityTests.PrivateField(session, "_steamClient").GetValue(session)!;
         object jobManager = typeof(SteamClient).GetField("jobManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
         var jobs = (IDictionary)jobManager.GetType().GetField("asyncJobs", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(jobManager)!;
+        FieldInfo logonRequested = DaemonReliabilityTests.PrivateField(session, "_logonRequested");
         FieldInfo loggedOn = DaemonReliabilityTests.PrivateField(session, "_loggedOn");
-        object answeredLogon = loggedOn.GetValue(session)!;
+        object? answeredLogon = null;
         var answered = new HashSet<JobID>();
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -84,8 +86,9 @@ internal sealed class SteamOnThisMachine : IAsyncDisposable
                 }
             }
 
-            object logon = loggedOn.GetValue(session)!;
-            if (!ReferenceEquals(logon, answeredLogon) && (bool)DaemonReliabilityTests.PrivateField(session, "_logonRequested").GetValue(session)!)
+            // A log-on that was sent before the first look here counts as well. The session makes the place for the answer
+            // before it marks the log-on as requested, so with the mark read first, that place is the one of this log-on.
+            if ((bool)logonRequested.GetValue(session)! && loggedOn.GetValue(session) is { } logon && !ReferenceEquals(logon, answeredLogon))
             {
                 answeredLogon = logon;
                 _ = AnswerLogonAsync(session, client);
@@ -96,8 +99,9 @@ internal sealed class SteamOnThisMachine : IAsyncDisposable
 
     private async Task AnswerLogonAsync(Steam3Session session, SteamClient client)
     {
-        var details = (SteamUser.LogOnDetails)DaemonReliabilityTests.PrivateField(session, "_logonDetails").GetValue(session)!;
-        Logons.Enqueue(details.AccessToken!);
+        // The session copies the login from its store into the log-on after it marked the log-on as requested.
+        var store = (UserAccountStore)DaemonReliabilityTests.PrivateField(session, "_userAccountStore").GetValue(session)!;
+        Logons.Enqueue(store.AccessToken);
         EResult result = await CheckLogonAsync();
         AtomicCredentialAndCellIdWriteTests.PostLoggedOnCellId(client, 1, result);
         if (result == EResult.OK)
