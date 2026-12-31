@@ -1,8 +1,12 @@
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using SteamKit2;
+using SteamKit2.Internal;
 using SteamPrefill.Api;
+using SteamPrefill.Handlers.Steam;
 using Xunit;
 
 namespace SteamPrefill.Test
@@ -14,8 +18,11 @@ namespace SteamPrefill.Test
     /// </summary>
     // The challenge being answered is the process-wide current one, so no other test may create a challenge meanwhile.
     [Collection("SteamAccountFile")]
-    public sealed class PhoneApprovalCodeTests
+    public sealed class PhoneApprovalCodeTests : IDisposable
     {
+        // Holds the real Config folder aside until it is disposed.
+        private readonly SavedLoginOutlivesRefusedReadsTests _emptyConfig = new();
+
         private static readonly Regex ChallengeSent = new(@"^Sending credential challenge via socket: (\S+) \(id: (\S+)\)$");
 
         [Fact]
@@ -150,6 +157,119 @@ namespace SteamPrefill.Test
 
             Assert.Equal("FGHIJ", await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.True(Volatile.Read(ref unansweredLogged), "the unanswered code left no line in the log");
+        }
+
+        [Theory(Timeout = 60_000)]
+        [InlineData(EResult.RateLimitExceeded, true)]
+        [InlineData(EResult.RateLimitExceeded, false)]
+        [InlineData(EResult.AccountLoginDeniedThrottle, true)]
+        [InlineData(EResult.AccountLoginDeniedThrottle, false)]
+        public async Task AfterTooManyCodesThePhoneApprovalStillSignsInAsync(EResult refusal, bool answered)
+        {
+            await using SteamOnThisMachine steam = SteamThatRefuses(refusal);
+            await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
+            JsonElement onlyThePhone = await SendTheFirstCodeAsync(daemon, steam);
+            Assert.Equal("device-confirmation", SavedLoginFileTests.Text(onlyThePhone, "credentialType"));
+            Assert.Equal("too-many-attempts", SavedLoginFileTests.Text(onlyThePhone, "reasonCode"));
+
+            if (answered)
+            {
+                ConnectedDaemon.AssertSuccess(await daemon.AnswerAsync(onlyThePhone, "confirm"));
+            }
+            await Task.Delay(300);
+            Assert.Equal(5, daemon.Questions.Length);
+            steam.Approve();
+
+            await daemon.WaitForStatusAsync(status => ConnectedDaemon.Flag(status, "isLoggedIn"), TimeSpan.FromSeconds(1));
+            Assert.Equal(1, steam.CodesSent);
+            Assert.Equal(5, daemon.Questions.Length);
+        }
+
+        [Fact(Timeout = 60_000)]
+        public async Task AfterTooManyCodesASignInWithoutThePhoneApprovalEndsAsync()
+        {
+            await using SteamOnThisMachine steam = SteamThatRefuses(EResult.RateLimitExceeded);
+            await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
+            _ = steam.AnswerNextSignIn(daemon.Commands);
+            ConnectedDaemon.AssertSuccess(await daemon.AnswerAsync(await daemon.LogInAsync("typed-user"), "confirm"));
+            JsonElement code = await daemon.WaitForQuestionAsync(3);
+            // From here on the approval is given up after a second.
+            SecureCredentialExchange.ChallengeLifetime = TimeSpan.FromMilliseconds(500);
+            Steam3Session.CodeAnswerTime = TimeSpan.FromMilliseconds(500);
+            ConnectedDaemon.AssertSuccess(await daemon.AnswerAsync(code, "ABCDE"));
+            Assert.Equal("too-many-attempts", SavedLoginFileTests.Text(await daemon.WaitForQuestionAsync(4), "reasonCode"));
+
+            await daemon.WaitForStatusAsync(status => !ConnectedDaemon.Flag(status, "isLoggingIn"), TimeSpan.FromSeconds(3));
+            Assert.Equal(1, steam.CodesSent);
+            Assert.Equal(5, daemon.Questions.Length);
+
+            ShowEveryQuestionForItsUsualTime();
+            ConnectedDaemon.AssertSuccess(await daemon.SendAsync("login").WaitAsync(ConnectedDaemon.Limit));
+            JsonElement username = await daemon.WaitForQuestionAsync(5);
+            Assert.Equal("username", SavedLoginFileTests.Text(username, "credentialType"));
+            ConnectedDaemon.AssertSuccess(await daemon.AnswerAsync(username, "typed-user"));
+            Assert.Equal("password", SavedLoginFileTests.Text(await daemon.WaitForQuestionAsync(6), "credentialType"));
+        }
+
+        [Theory(Timeout = 60_000)]
+        [InlineData("cancel-login")]
+        [InlineData("shutdown")]
+        public async Task AfterTooManyCodesASignInStillEndsAtOnceAsync(string command)
+        {
+            await using SteamOnThisMachine steam = SteamThatRefuses(EResult.RateLimitExceeded);
+            await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
+            await SendTheFirstCodeAsync(daemon, steam);
+            var signIn = (Task)DaemonReliabilityTests.PrivateField(daemon.Commands, "_loginTask").GetValue(daemon.Commands)!;
+
+            _ = daemon.SendAsync(command);
+            await signIn.WaitAsync(TimeSpan.FromSeconds(1));
+
+            // Neither end is a refusal by Steam.
+            Assert.DoesNotContain(daemon.AuthStates, state => SavedLoginFileTests.Text(state, "errorCode") == "login-failed");
+            Assert.Equal(5, daemon.Questions.Length);
+        }
+
+        [Fact(Timeout = 60_000)]
+        public async Task AWrongCodeDuringThePhoneWaitIsAskedForAgainAsync()
+        {
+            await using SteamOnThisMachine steam = SteamThatRefuses(EResult.TwoFactorCodeMismatch);
+            await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
+            JsonElement again = await SendTheFirstCodeAsync(daemon, steam);
+            Assert.Equal("2fa", SavedLoginFileTests.Text(again, "credentialType"));
+            Assert.Null(SavedLoginFileTests.Text(again, "reasonCode"));
+
+            ConnectedDaemon.AssertSuccess(await daemon.AnswerAsync(again, "FGHIJ"));
+
+            await daemon.WaitForStatusAsync(status => ConnectedDaemon.Flag(status, "isLoggedIn"));
+            Assert.Equal(2, steam.CodesSent);
+        }
+
+        public void Dispose()
+        {
+            ShowEveryQuestionForItsUsualTime();
+            _emptyConfig.Dispose();
+        }
+
+        internal static void ShowEveryQuestionForItsUsualTime()
+        {
+            SecureCredentialExchange.ChallengeLifetime = TimeSpan.FromMinutes(5);
+            Steam3Session.CodeAnswerTime = TimeSpan.FromSeconds(30);
+        }
+
+        // Refuses the first code and takes every later one.
+        private static SteamOnThisMachine SteamThatRefuses(EResult refusal) => new()
+        {
+            Guard = EAuthSessionGuardType.k_EAuthSessionGuardType_DeviceConfirmation,
+            CheckCodeAsync = number => Task.FromResult(number == 1 ? refusal : EResult.OK)
+        };
+
+        // Signs in up to the code beside the phone approval, sends one, and returns the question after it.
+        private static async Task<JsonElement> SendTheFirstCodeAsync(ConnectedDaemon daemon, SteamOnThisMachine steam)
+        {
+            _ = steam.AnswerNextSignIn(daemon.Commands);
+            ConnectedDaemon.AssertSuccess(await daemon.AnswerAsync(await daemon.LogInAsync("typed-user"), "confirm"));
+            ConnectedDaemon.AssertSuccess(await daemon.AnswerAsync(await daemon.WaitForQuestionAsync(3), "ABCDE"));
+            return await daemon.WaitForQuestionAsync(4);
         }
 
         /// <summary>Every challenge the daemon sends from now on, read from the log line it writes for each.</summary>

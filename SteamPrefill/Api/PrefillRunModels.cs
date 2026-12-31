@@ -363,6 +363,18 @@ namespace SteamPrefill.Api
         /// <see cref="AuthStateData.ReasonCode"/>. Null after logout or once the next sign-in starts.
         /// </summary>
         public string? SignInFailure { get; init; }
+
+        /// <summary>
+        /// The text pushed with login-failed when the last sign-in failed, for a client that missed the push. Null after
+        /// a cancel or a logout, and once the next sign-in starts.
+        /// </summary>
+        public string? SignInFailureMessage { get; init; }
+
+        /// <summary>
+        /// login-not-saved while the login in use is only in memory, earlier-login-kept while the login file also still
+        /// holds an earlier login that can return after a restart. Null when it is saved and while not logged in.
+        /// </summary>
+        public string? LoginSaveFailure { get; init; }
     }
 
     /// <summary>
@@ -544,7 +556,7 @@ namespace SteamPrefill.Api
         public string? Message { get; init; }
         public string? ErrorCode { get; init; }
         /// <summary>
-        /// Why the sign-in failed, when the saved login could not be read or Steam takes no more tries for a while.  Null, and left out of the message, otherwise.
+        /// Why the sign-in failed: the saved login could not be read, Steam takes no more tries for a while, or a run still stopped.  With logged-in, why the login is not saved.  Null, and left out of the message, otherwise.
         /// </summary>
         public string? ReasonCode { get; init; }
     }

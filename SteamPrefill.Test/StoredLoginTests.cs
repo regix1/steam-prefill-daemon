@@ -1,4 +1,5 @@
 using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using Spectre.Console.Testing;
 using SteamKit2;
 using SteamPrefill.Api;
@@ -205,8 +206,10 @@ public sealed class StoredLoginTests : IDisposable
         Assert.True(withoutFolder.Success, withoutFolder.Error);
     }
 
+    // Each token has an id, because two that run out in the same second would else be the same login.
     internal static string Token(int days)
-        => new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(expires: DateTime.UtcNow.AddDays(days)));
+        => new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
+            claims: [new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())], expires: DateTime.UtcNow.AddDays(days)));
 
     private static void SaveLogin(string username, string? token)
     {
@@ -224,7 +227,7 @@ public sealed class StoredLoginTests : IDisposable
         return stream.ToArray();
     }
 
-    private static Queue<(string Type, string Id)> RecordChallenges(SocketCommandInterface commands)
+    internal static Queue<(string Type, string Id)> RecordChallenges(SocketCommandInterface commands)
     {
         var progress = new CallbackProgress();
         Queue<(string Type, string Id)> challenges = PhoneApprovalCodeTests.RecordChallenges(progress);
@@ -235,13 +238,16 @@ public sealed class StoredLoginTests : IDisposable
 
     // The sign-in writes a log line after it built its session and before it connects. The session is marked as
     // connected inside that line, so the sign-in goes straight to its log-on and no connection is opened.
-    private static Task<Steam3Session> ConnectWithoutSteam(SocketCommandInterface commands)
+    internal static Task<Steam3Session> ConnectWithoutSteam(SocketCommandInterface commands)
     {
         var connected = new TaskCompletionSource<Steam3Session>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The session of an earlier sign-in is still there until the next one begins.
+        object? earlier = DaemonReliabilityTests.PrivateField(commands, "_api").GetValue(commands);
         var progress = new SocketCommandInterface.SocketProgress(logWriter: _ =>
         {
             if (connected.Task.IsCompleted
                 || DaemonReliabilityTests.PrivateField(commands, "_api").GetValue(commands) is not SteamPrefillApi api
+                || ReferenceEquals(api, earlier)
                 || DaemonReliabilityTests.PrivateField(api, "_steamManager").GetValue(api) is not SteamManager manager)
             {
                 return;

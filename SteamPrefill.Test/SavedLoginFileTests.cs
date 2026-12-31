@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using LancachePrefill.Common;
 using Spectre.Console.Testing;
 using SteamKit2;
 using SteamPrefill.Api;
@@ -117,9 +118,8 @@ public sealed class SavedLoginFileTests : IDisposable
             (Text(push, "state"), Text(push, "message"), Text(push, "errorCode"), Text(push, "reasonCode")));
     }
 
-    // When Steam refuses a saved login (no sent login) and saving the cleared store fails because storage.key
-    // cannot be read, the save failure is thrown raw rather than as LoginFileUnreadableException,
-    // so the pushed sign-in failure must carry no reasonCode.
+    // When Steam refuses a saved login and the file cannot be changed because storage.key cannot be read, the person
+    // reads that Steam refused the login, and the log names the file.
     [Fact(Timeout = 60_000)]
     public async Task ARefusedSaveAtLogonPushesNoReadReasonAsync()
     {
@@ -132,31 +132,38 @@ public sealed class SavedLoginFileTests : IDisposable
         SavedLoginOutlivesRefusedReadsTests.Load().SetCredentialsFromToken("saved-user", "saved-token");
         using var session = new Steam3Session(new TestConsole(), new StaticAuthProvider("test", "test"));
 
-        Exception? saveFailure;
+        Exception? refusal;
+        string? previousLogFile = FileLogger.LogFilePath;
+        string logFile = Path.Combine(Path.GetTempPath(), $"steam-refused-save-{Guid.NewGuid():N}.log");
+        FileLogger.LogFilePath = logFile;
         File.Delete(keyPath);
         File.CreateSymbolicLink(keyPath, keyPath);
         try
         {
-            saveFailure = await DaemonReliabilityTests.RunLoginWithLogonResultsAsync(
+            refusal = await DaemonReliabilityTests.RunLoginWithLogonResultsAsync(
                 session, disconnectAfterRefusal: false, EResult.Revoked);
         }
         finally
         {
             File.Delete(keyPath);
+            FileLogger.LogFilePath = previousLogFile;
         }
+        string log = File.ReadAllText(logFile);
+        File.Delete(logFile);
         File.Delete(AccountPath);
 
-        Assert.NotNull(saveFailure);
+        Assert.Contains(AccountPath, log, StringComparison.Ordinal);
+        Assert.Equal(EResult.Revoked, Assert.IsType<SteamKit2.Authentication.AuthenticationException>(refusal).Result);
         JsonElement push = await ReadSignInPushAsync(async commands =>
         {
             await SignInReasonInStatusTests.LogInAsync(commands);
             await SignInReasonInStatusTests.FailTheQuestionAsync(
                 (SocketAuthProvider)DaemonReliabilityTests.PrivateField(commands, "_authProvider").GetValue(commands)!,
-                saveFailure!);
+                refusal!);
             await SignInReasonInStatusTests.SignInEndsAsync(commands);
         });
 
-        Assert.Equal(("awaiting-login", "Steam sign-in did not complete. Sign in again.", "auth-lost", null),
+        Assert.Equal(("awaiting-login", "Steam sign-in did not complete. Sign in again.", "login-failed", null),
             (Text(push, "state"), Text(push, "message"), Text(push, "errorCode"), Text(push, "reasonCode")));
         Assert.False(push.TryGetProperty("reasonCode", out _), $"the push names a reason: {push}");
     }

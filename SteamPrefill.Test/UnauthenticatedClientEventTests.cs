@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -70,6 +71,61 @@ public sealed class UnauthenticatedClientEventTests
                 "A client that never sent the socket secret received the sign-in state event: " + first.RootElement.GetRawText());
             Assert.Equal("status-id", first.RootElement.GetProperty("id").GetString());
             Assert.False(first.RootElement.GetProperty("success").GetBoolean());
+        }
+        finally
+        {
+            await server.StopAsync();
+            Environment.SetEnvironmentVariable(SocketSecretVariable, originalSecret);
+        }
+    }
+
+    [Fact]
+    public async Task ClosedClientCostsOneLogLineAndTheOthersStillGetTheEvent()
+    {
+        string? originalSecret = Environment.GetEnvironmentVariable(SocketSecretVariable);
+        Environment.SetEnvironmentVariable(SocketSecretVariable, null);
+        int port = GetFreeTcpPort();
+        var logLines = new ConcurrentQueue<string>();
+        var progress = new CallbackProgress();
+        progress.LogReceived += (_, message) => logLines.Enqueue(message);
+        await using var server = new SocketServer(port, progress, IPAddress.Loopback);
+
+        try
+        {
+            await server.StartAsync();
+            var clients = (System.Collections.IDictionary)typeof(SocketServer)
+                .GetField("_clients", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(server)!;
+
+            using var closing = new TcpClient();
+            await closing.ConnectAsync(IPAddress.Loopback, port);
+            await WaitUntilAsync(() => clients.Count == 1);
+            string closedId = clients.Keys.Cast<string>().Single();
+            var closedClient = (IDisposable)clients[closedId]!;
+
+            // The server accepts the second client only after it has started to serve the first one, so closing the
+            // first one below always ends a handler that runs.
+            using var remaining = new TcpClient();
+            await remaining.ConnectAsync(IPAddress.Loopback, port);
+            await WaitUntilAsync(() => clients.Count == 2);
+
+            // A broadcast can still hold a client that the server has just closed and removed. Putting the closed
+            // client back makes the broadcast meet it every time.
+            closedClient.Dispose();
+            await WaitUntilAsync(() => !clients.Contains(closedId));
+            clients[closedId] = closedClient;
+            try
+            {
+                await server.BroadcastAuthStateAsync(new AuthStateEvent("logged-in"));
+            }
+            finally
+            {
+                clients.Remove(closedId);
+            }
+
+            Assert.Single(logLines, line => line.StartsWith("Failed to send event to ", StringComparison.Ordinal));
+            using JsonDocument received = await ReadFrameAsync(remaining.GetStream()).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("auth-state", received.RootElement.GetProperty("type").GetString());
         }
         finally
         {

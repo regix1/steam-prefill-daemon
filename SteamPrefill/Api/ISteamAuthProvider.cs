@@ -41,7 +41,8 @@ public interface ISteamAuthProvider
     /// Registers how the sign-in takes a Steam Guard code while Steam waits for the phone approval. Once the device
     /// confirmation is acknowledged, a provider that can ask for a code asks for one and hands it to
     /// <paramref name="sendCode"/>, asking again while that throws a SteamKit2 <c>AuthenticationException</c> (a code Steam
-    /// refused). Disposing the registration ends the ask.
+    /// refused). When Steam refused it because of too many attempts, no more codes are asked for and only the phone
+    /// approval is left. Disposing the registration ends the ask.
     /// </summary>
     IDisposable OnPhoneApprovalCode(Func<string, Task> sendCode);
 

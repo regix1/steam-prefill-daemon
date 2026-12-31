@@ -43,6 +43,9 @@ public sealed class SocketCommandInterface : IDisposable
     // Why the last sign-in failed, until the next one starts or logout clears it. Read and written under _lifecycle.
     private string? _signInFailure;
 
+    // The text that was pushed with login-failed for that sign-in. Set and cleared with _signInFailure.
+    private string? _signInFailureMessage;
+
     // Auto-login challenge storage
     private readonly Dictionary<string, AutoLoginChallengeData> _pendingAutoLoginChallenges = new();
 
@@ -64,6 +67,13 @@ public sealed class SocketCommandInterface : IDisposable
 
     // Above the 5 seconds a sent login renewal may take, below the 7 seconds LANCache Manager waits.
     private static readonly TimeSpan StopLimit = TimeSpan.FromSeconds(6);
+
+    // What a log out waits for the runs, a sign-in and its own message together, before it finishes without them.
+    private static readonly TimeSpan LogoutLoginTaskTimeout = TimeSpan.FromSeconds(8);
+
+    // How long a sign-in waits for the runs of the session before it. LANCache Manager waits 30 seconds for the first
+    // question. Only a test sets it.
+    internal static TimeSpan RunDrainLimit { get; set; } = TimeSpan.FromSeconds(25);
 
     public SocketCommandInterface(string socketPath)
         : this(socketPath, TimeProvider.System)
@@ -123,10 +133,11 @@ public sealed class SocketCommandInterface : IDisposable
         // EndSessionAsync can block the calling thread during session disconnect, so start it on the pool.
         Task session = Task.Run(() => EndSessionAsync(false));
         Task server = Task.Run(_socketServer.StopAsync);
+        Task lastSave = Task.Run(SaveLoginInMemory);
         bool timedOut = false;
         try
         {
-            await Task.WhenAll(cancel, session, server).WaitAsync(StopLimit);
+            await Task.WhenAll(cancel, session, server, lastSave).WaitAsync(StopLimit);
         }
         catch (TimeoutException)
         {
@@ -143,9 +154,31 @@ public sealed class SocketCommandInterface : IDisposable
         }
     }
 
+    // The last try for a login that could not be saved, which would end with the process. It waits for another container
+    // that holds the lock file for at most 2 of the 6 seconds of StopLimit.
+    private void SaveLoginInMemory()
+    {
+        lock (_lifecycle)
+        {
+            if (UserAccountStore.LoginSaveFailure != null) UserAccountStore.LoadFromFile().Save();
+        }
+    }
+
     private async Task<CommandResponse> HandleCommandAsync(CommandRequest request, CancellationToken cancellationToken)
     {
         _progress.OnLog(LogLevel.Info, $"Processing command: {request.Type} (ID: {request.Id})");
+
+        // A stop closes the session first, which is no reason to ask a person to sign in.
+        if (_cts.IsCancellationRequested && !PreLoginCommands.Contains(request.Type))
+        {
+            return new CommandResponse
+            {
+                Id = request.Id,
+                Success = false,
+                Error = "The prefill daemon could not complete the request. Try again.",
+                CompletedAt = DateTime.UtcNow
+            };
+        }
 
         // Security check: Reject non-login commands if not authenticated
         if (!_isLoggedIn && !PreLoginCommands.Contains(request.Type))
@@ -215,7 +248,7 @@ public sealed class SocketCommandInterface : IDisposable
     {
         lock (_lifecycle)
         {
-            if (!_isLoggedIn && !_isLoggingIn && StartLogin(request, null) is { } refusal) return Task.FromResult(refusal);
+            if (!_isLoggedIn && !_isLoggingIn) StartLogin(null);
             return Task.FromResult(new CommandResponse
             {
                 Id = request.Id,
@@ -226,14 +259,14 @@ public sealed class SocketCommandInterface : IDisposable
         }
     }
 
-    // Returns the refusal while an ended run still waits for its last request, and null once the sign-in started.
-    private CommandResponse? StartLogin(CommandRequest request, AutoLoginCredentials? sentLogin)
+    // Called under _lifecycle. The state is set here, so a status, a cancel, a log out and a second sign-in know this one
+    // from the start. What it has to wait for is inside its task.
+    private void StartLogin(AutoLoginCredentials? sentLogin)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _cts.Token.ThrowIfCancellationRequested();
-        if (_prefillOperation.IsRunning) return new CommandResponse { Id = request.Id, Success = false, Error = "Active operations must drain before login.", ErrorCode = "prefill-active" };
         var previous = _api;
-        var previousLogin = _loginTask;
+        Task previousLogin = _loginTask ?? Task.CompletedTask;
         var generation = ++_loginGeneration;
         var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
         var loginToken = cancellation.Token;
@@ -242,6 +275,7 @@ public sealed class SocketCommandInterface : IDisposable
         // Both described the sign-in that ended; while this one runs, no reader may act on them.
         _signOutCode = null;
         _signInFailure = null;
+        _signInFailureMessage = null;
         SteamPrefillApi? api = null;
         void Commit(Action save)
         {
@@ -258,10 +292,19 @@ public sealed class SocketCommandInterface : IDisposable
         api.AuthenticationLost += result => HandleAuthenticationLost(api, generation, result);
         _loginTask = Task.Run(async () =>
         {
+            bool runsStayed = false;
             try
             {
-                if (previousLogin != null) await previousLogin;
-                if (previous != null) DisposeOrphanedApi(previous);
+                // Before the login file is read, so the last save of the session before this one is in it.
+                try
+                {
+                    await Task.WhenAll(previousLogin, EndRunsThenCloseAsync(previous)).WaitAsync(RunDrainLimit, loginToken);
+                }
+                catch (TimeoutException timeout)
+                {
+                    runsStayed = true;
+                    throw new InvalidOperationException("A prefill of the earlier session is still stopping.", timeout);
+                }
                 await api.InitializeAsync(cancellation.Token);
                 lock (_lifecycle)
                 {
@@ -271,7 +314,8 @@ public sealed class SocketCommandInterface : IDisposable
                     _isLoggingIn = false;
                     // A later shutdown push must not repeat the reason for an earlier sign-out.
                     _signOutCode = null;
-                    _statusPublication = PublishStatusAsync(_statusPublication, "logged-in", "Authenticated and ready for commands");
+                    _statusPublication = PublishStatusAsync(_statusPublication, "logged-in", "Authenticated and ready for commands",
+                        reasonCode: UserAccountStore.LoginSaveFailure);
                 }
             }
             catch (Exception ex)
@@ -287,15 +331,16 @@ public sealed class SocketCommandInterface : IDisposable
                             _signOutCode = SignOutCodeAfterUnfinishedSignIn(ex);
                             _signInFailure = ex switch
                             {
+                                _ when runsStayed => "prefill-active",
                                 LoginFileUnreadableException => LoginFileUnreadableException.ReasonCode,
-                                SteamKit2.Authentication.AuthenticationException
-                                {
-                                    Result: EResult.RateLimitExceeded or EResult.AccountLoginDeniedThrottle
-                                } => "too-many-attempts",
+                                SteamKit2.Authentication.AuthenticationException refused
+                                    when SocketAuthProvider.IsTooManyAttempts(refused.Result) => "too-many-attempts",
                                 _ => null
                             };
-                            _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login",
-                                "Steam sign-in did not complete. Sign in again.", FailedSignInPushCode(ex), _signInFailure);
+                            const string message = "Steam sign-in did not complete. Sign in again.";
+                            string? pushCode = runsStayed ? "login-failed" : FailedSignInPushCode(ex);
+                            if (pushCode == "login-failed") _signInFailureMessage = message;
+                            _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login", message, pushCode, _signInFailure);
                         }
                         _isLoggingIn = false;
                     }
@@ -313,7 +358,18 @@ public sealed class SocketCommandInterface : IDisposable
                 cancellation.Dispose();
             }
         });
-        return null;
+    }
+
+    /// <summary>
+    /// Cancels every run, and closes the session they used once they have ended. Takes no token, because the session has
+    /// to be closed also when the caller gives up waiting. Never touches the state of the sign-in, which can belong to a
+    /// newer one by then. Called without _lifecycle, which a run takes while it ends.
+    /// </summary>
+    private async Task EndRunsThenCloseAsync(SteamPrefillApi? session)
+    {
+        await _prefillOperation.CancelAllAndWaitAsync();
+        // On the pool, because a close waits for the thread that handles Steam's answers.
+        if (session != null) await Task.Run(() => DisposeOrphanedApi(session));
     }
 
     private void HandleAuthenticationLost(SteamPrefillApi api, long generation, EResult? result)
@@ -367,13 +423,17 @@ public sealed class SocketCommandInterface : IDisposable
         SteamPrefillApi? api;
         Task? login;
         CancellationTokenSource? cancellation;
-        Task completion;
+        Task publication;
         lock (_lifecycle)
         {
             if (onlyLogin && !_isLoggingIn) return;
             // Before anything ends: when the saved login cannot be deleted this throws, the log out is answered as
-            // failed, and the session stays as it was.
-            if (erase) EraseAccountStore(_progress);
+            // failed, and the session stays as it was. From here on nothing that began before can save its login.
+            if (erase)
+            {
+                EraseAccountStore(_progress);
+                UserAccountStore.ForgetLoginInMemory();
+            }
             ++_loginGeneration;
             _pendingAutoLoginChallenges.Clear();
             api = _api;
@@ -383,26 +443,41 @@ public sealed class SocketCommandInterface : IDisposable
             _loginCts = null;
             login = _loginTask;
             foreach (var run in _runs.Values) run.Progress.TryChooseTerminal("canceled");
-            completion = _prefillOperation.CancelAllAndWaitAsync();
             if (erase)
             {
                 _signOutCode = null;
                 _signInFailure = null;
+                _signInFailureMessage = null;
             }
             else if (onlyLogin)
             {
                 // The manager's cancel can arrive before the sign-in gives up by itself.
                 _signOutCode = SignOutCodeAfterUnfinishedSignIn(null);
             }
-            _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login", "Login required", _signOutCode);
+            publication = _statusPublication = PublishStatusAsync(_statusPublication, "awaiting-login", "Login required", _signOutCode);
             _authProvider.CancelPendingRequest();
         }
         try { cancellation?.Cancel(); }
         catch (ObjectDisposedException) { /* Login already completed. */ }
-        await completion;
-        if (api != null) DisposeOrphanedApi(api);
-        if (login != null) await login;
-        await _statusPublication;
+
+        Task runs = Task.CompletedTask;
+        // A run that still stops belongs to an earlier session, which the canceled sign-in closes once the run ended.
+        if (!onlyLogin) runs = EndRunsThenCloseAsync(api);
+        else if (api != null) DisposeOrphanedApi(api);
+        Task ended = Task.WhenAll(runs, login ?? Task.CompletedTask, publication);
+        if (!erase)
+        {
+            await ended;
+            return;
+        }
+        try
+        {
+            await ended.WaitAsync(LogoutLoginTaskTimeout);
+        }
+        catch (TimeoutException)
+        {
+            _progress.OnLog(LogLevel.Warning, "Log out finished before the runs or the sign-in it ended");
+        }
     }
 
     private async Task<CommandResponse> HandleLogoutAsync(CommandRequest request, CancellationToken cancellationToken)
@@ -424,7 +499,9 @@ public sealed class SocketCommandInterface : IDisposable
             "cancel-login" or "cancel-prefill" or "change-concurrency" or "provide-credential" or "status" or "get-operation" or "shutdown"
                 => DaemonCommandLane.Control,
             "get-owned-games" or "get-selected-apps" or "get-cache-info" or
-                "get-selected-apps-status" or "check-cache-status"
+                "get-selected-apps-status" or "check-cache-status" or
+                // Answered when its sign-in is over, and a log out must not wait behind it.
+                "provide-auto-login"
                 => DaemonCommandLane.Concurrent,
             _ => DaemonCommandLane.Serialized
         };
@@ -717,7 +794,7 @@ public sealed class SocketCommandInterface : IDisposable
                         Error = "The sign-in attempt has ended. Sign in again.",
                         CompletedAt = DateTime.UtcNow
                     };
-                if (!_isLoggedIn && !_isLoggingIn && StartLogin(request, autoLoginData) is { } refusal) return refusal;
+                if (!_isLoggedIn && !_isLoggingIn) StartLogin(autoLoginData);
                 login = _loginTask;
                 acceptedApi = _api;
                 acceptedGeneration = _loginGeneration;
@@ -760,6 +837,8 @@ public sealed class SocketCommandInterface : IDisposable
                     ,
                     ErrorCode = ready ? null : _signOutCode,
                     SignInFailure = _signInFailure,
+                    SignInFailureMessage = _signInFailureMessage,
+                    LoginSaveFailure = ready ? UserAccountStore.LoginSaveFailure : null,
                     ProtocolVersion = PrefillProtocol.Version,
                     Features = [.. PrefillProtocol.Features, "cacheStatusAppIds", "cacheStatusV2", "prefillMode", "addressProbe", "phoneApprovalCode"],
                     DaemonInstanceId = _protocol.DaemonInstanceId,
@@ -1046,7 +1125,7 @@ public sealed class SocketCommandInterface : IDisposable
                 }
                 finally
                 {
-                    await run.CompleteAsync();
+                    await run.CompleteAsync(token);
                     PrefillRun.Current.Value = null;
                 }
             }, _cts.Token).GetAwaiter().GetResult();
@@ -1403,6 +1482,8 @@ public sealed class SocketCommandInterface : IDisposable
     /// </summary>
     private static void EraseAccountStore(SocketProgress progress)
     {
+        // Another container can be about to put a login in the place of the file. The log out goes on without the lock.
+        using FileStream? lockFile = UserAccountStore.TryLockLoginFile();
         try { File.Delete(AppConfig.AccountSettingsStorePath); }
         catch (DirectoryNotFoundException) { /* Without its folder no login is saved. */ }
         progress.OnLog(LogLevel.Info, "No account credentials are left on disk");

@@ -29,6 +29,12 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
 
     public void Dispose()
     {
+        UserAccountStore.ForgetLoginInMemory();
+        // A test that failed can leave the folder refused, which would fail every test after it.
+        if (new DirectoryInfo(Folder).LinkTarget is not null)
+        {
+            OpenFolder();
+        }
         Directory.Delete(Folder, recursive: true);
         Directory.Move(OriginalFolder, Folder);
     }
@@ -180,7 +186,7 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         Directory.Move(Folder + ".moved", Folder);
     }
 
-    private static void RefuseKey()
+    internal static void RefuseKey()
     {
         File.Move(KeyPath, KeyPath + ".moved");
         File.CreateSymbolicLink(KeyPath, KeyPath);
@@ -188,7 +194,7 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
     }
 
     // The link stands for the key file, so a daemon that deleted the link deleted the key.
-    private static void OpenKey()
+    internal static void OpenKey()
     {
         if (new FileInfo(KeyPath).LinkTarget is null)
         {

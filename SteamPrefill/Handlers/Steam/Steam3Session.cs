@@ -8,6 +8,11 @@ namespace SteamPrefill.Handlers.Steam
         private const int MaxLicenseListTries = 3;
 
         /// <summary>
+        /// What Steam has at least to answer a code that was typed just before its question ran out. Only a test sets it.
+        /// </summary>
+        internal static TimeSpan CodeAnswerTime { get; set; } = TimeSpan.FromSeconds(30);
+
+        /// <summary>
         /// CellId represents the region that the user is geographically located in, and determines which Connection Managers and CDNs
         /// will be used by SteamPrefill.
         ///
@@ -31,10 +36,18 @@ namespace SteamPrefill.Handlers.Steam
                 {
                     return AppConfig.CellIdOverride.Value;
                 }
-                if (File.Exists(AppConfig.CachedCellIdPath))
+                try
                 {
                     if (uint.TryParse(File.ReadAllText(AppConfig.CachedCellIdPath), out uint cellId)) return cellId;
                     _ansiConsole.LogMarkupLine($"The saved region is not a number, so Steam picks one: {AppConfig.CachedCellIdPath.EscapeMarkup()}");
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // Nothing is saved before the first sign-in.
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _ansiConsole.LogMarkupLine($"The saved region could not be read, so Steam picks one: {AppConfig.CachedCellIdPath.EscapeMarkup()} : {ex.Message.EscapeMarkup()}");
                 }
                 return 0;
             }
@@ -375,9 +388,13 @@ namespace SteamPrefill.Handlers.Steam
 
             // Starting polling Steam for authentication response
             // Pass cancellation token so we can abort if cancel-login is called
-            // Also add a 3-minute timeout as a safety measure for device confirmation
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+            // Also add a 3-minute timeout as a safety measure for device confirmation. Each question to the person moves
+            // it, so that Steam still answers a code typed at the last moment and nobody is cut off before the time shown.
+            using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            limit.CancelAfter(TimeSpan.FromMinutes(3));
+            var questions = _authProvider as SocketAuthProvider;
+            void MoveLimit(DateTime expiresAt) => limit.CancelAfter(expiresAt - DateTime.UtcNow + CodeAnswerTime);
+            if (questions != null) questions.QuestionAsked += MoveLimit;
             // While Steam waits for the phone approval it also takes a Steam Guard code into this session; the next poll
             // then returns the tokens. Ends with the poll, so no code is asked for once the sign-in is over.
             using var phoneApprovalCode = _authProvider?.OnPhoneApprovalCode(
@@ -385,7 +402,7 @@ namespace SteamPrefill.Handlers.Steam
 
             try
             {
-                var pollResponse = await authSession.PollingWaitForResultAsync(linkedCts.Token);
+                var pollResponse = await authSession.PollingWaitForResultAsync(limit.Token);
                 _userAccountStore.AccessToken = pollResponse.RefreshToken;
                 _userAccountStore.Save();
             }
@@ -394,9 +411,13 @@ namespace SteamPrefill.Handlers.Steam
                 // Steam's authentication session timed out (~2 minutes for mobile confirmation)
                 throw new AuthenticationException("Authentication session expired. Please try again and confirm on your Steam Mobile App within 2 minutes, or use a 2FA code instead.");
             }
-            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 throw new AuthenticationException("Authentication timed out waiting for device confirmation. Please try again.");
+            }
+            finally
+            {
+                if (questions != null) questions.QuestionAsked -= MoveLimit;
             }
 
             // Clearing password so it doesn't stay in memory
@@ -521,11 +542,7 @@ namespace SteamPrefill.Handlers.Steam
                 or EResult.Expired or EResult.Revoked)
             {
                 _ansiConsole.LogMarkupLine(Red("Steam refused the saved login!  Sign in again with your password."));
-                if (_sentLogin == null)
-                {
-                    _userAccountStore.AccessToken = null;
-                    _userAccountStore.Save();
-                }
+                _userAccountStore.EraseRefusedLogin();
                 throw new SteamKit2.Authentication.AuthenticationException($"Steam refused the saved login : {loggedOn.Result}", loggedOn.Result);
             }
             // SteamGuard code required
@@ -545,6 +562,8 @@ namespace SteamPrefill.Handlers.Steam
             }
 
             if (_sentLogin != null) _userAccountStore.SetCredentialsFromToken(_sentLogin.Username, _sentLogin.RefreshToken);
+            // The login in use could not be saved before, and the file may take it now.
+            else if (UserAccountStore.LoginSaveFailure != null) _userAccountStore.Save();
 
             _ansiConsole.LogMarkupLine("Logged into Steam");
 

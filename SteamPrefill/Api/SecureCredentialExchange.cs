@@ -30,14 +30,16 @@ public sealed class SecureCredentialExchange : IDisposable
     private static SecureCredentialExchange? _currentChallenge;
     private static readonly object _lock = new();
 
+    /// <summary>How long a person has to answer a question. Only a test sets it.</summary>
+    internal static TimeSpan ChallengeLifetime { get; set; } = TimeSpan.FromMinutes(5);
+
     public string ChallengeId => _challengeId;
-    public bool IsExpired => DateTime.UtcNow > _expiresAt;
     private readonly DateTime _expiresAt;
 
     private SecureCredentialExchange()
     {
         _challengeId = Guid.NewGuid().ToString("N");
-        _expiresAt = DateTime.UtcNow.AddMinutes(5); // Challenge expires in 5 minutes
+        _expiresAt = DateTime.UtcNow + ChallengeLifetime;
         GenerateKeyPair();
     }
 
@@ -61,7 +63,7 @@ public sealed class SecureCredentialExchange : IDisposable
     /// Creates a new credential challenge.
     /// The challenge is sent via socket to the client.
     /// </summary>
-    public static CredentialChallenge CreateChallenge(string credentialType, string? email = null)
+    public static CredentialChallenge CreateChallenge(string credentialType, string? email = null, string? reasonCode = null)
     {
         lock (_lock)
         {
@@ -77,6 +79,7 @@ public sealed class SecureCredentialExchange : IDisposable
                 ChallengeId = exchange._challengeId,
                 CredentialType = credentialType,
                 Email = email,
+                ReasonCode = reasonCode,
                 ServerPublicKey = Convert.ToBase64String(exchange._serverPublicKey!),
                 ExpiresAt = exchange._expiresAt,
                 CreatedAt = DateTime.UtcNow
@@ -86,7 +89,8 @@ public sealed class SecureCredentialExchange : IDisposable
 
     /// <summary>
     /// Decrypts credentials from an encrypted credential response.
-    /// Returns null if decryption fails or challenge is invalid/expired.
+    /// Returns null if decryption fails or the challenge is not the current one. When a question runs out is decided by
+    /// the wait for its answer, so an answer that came in time is still decrypted a moment later.
     /// </summary>
     public static string? DecryptCredential(EncryptedCredentialResponse response)
     {
@@ -97,13 +101,6 @@ public sealed class SecureCredentialExchange : IDisposable
 
             if (_currentChallenge._challengeId != response.ChallengeId)
                 return null;
-
-            if (_currentChallenge.IsExpired)
-            {
-                _currentChallenge.Dispose();
-                _currentChallenge = null;
-                return null;
-            }
 
             try
             {
@@ -218,6 +215,12 @@ public class CredentialChallenge
     public string ChallengeId { get; init; } = string.Empty;
     public string CredentialType { get; init; } = string.Empty; // "username", "password", "2fa", "steamguard"
     public string? Email { get; init; }
+
+    /// <summary>
+    /// Why the question is asked again: too-many-attempts when Steam takes no more codes and only the approval on the
+    /// phone is left. Null otherwise.
+    /// </summary>
+    public string? ReasonCode { get; init; }
     public string ServerPublicKey { get; init; } = string.Empty;
     public DateTime CreatedAt { get; init; }
     public DateTime ExpiresAt { get; init; }

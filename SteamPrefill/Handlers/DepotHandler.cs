@@ -1,4 +1,6 @@
-﻿namespace SteamPrefill.Handlers
+﻿using System.Runtime.CompilerServices;
+
+namespace SteamPrefill.Handlers
 {
     public sealed class DepotHandler
     {
@@ -10,7 +12,12 @@
         /// KeyValue store of DepotId/ManifestId, that keeps a history of which manifest version(s) have been downloaded for each depot id.
         /// If a manifest version is found for a specific depot, than that depot can be considered as previously downloaded.
         /// </summary>
-        private Dictionary<uint, HashSet<ulong>> _downloadedDepots;
+        private Dictionary<uint, HashSet<ulong>> _downloadedDepots = new();
+        // False until the file's entries are in _downloadedDepots, which can hold entries of the manager before that.
+        private bool _listRead;
+        // Holds each run that has already named the unreadable or damaged list in its log, and this handler for a check
+        // outside a run.
+        private readonly ConditionalWeakTable<object, object> _listFailureLogged = new();
         private readonly object _commit = new();
         private readonly string _successPath;
         private readonly Action<string, string> _replace;
@@ -34,7 +41,33 @@
             _successPath = successPath ?? AppConfig.SuccessfullyDownloadedDepotsPath;
             _replace = replace ?? ((source, destination) => File.Move(source, destination, true));
             _baselineStore = baselineStore ?? new IncrementalBaselineStore();
-            _downloadedDepots = Read();
+        }
+
+        // Adds the file's entries to those the manager sent, once the file can be read. Until then a check goes on without
+        // them, and only a finished game fails, because its list would be saved over the one that could not be read.
+        // Called under _commit.
+        private Dictionary<uint, HashSet<ulong>> ReadDownloadedDepots(bool throwWhenRefused = false)
+        {
+            if (_listRead) return _downloadedDepots;
+            try
+            {
+                foreach ((uint depotId, HashSet<ulong> manifestIds) in Read())
+                {
+                    if (!_downloadedDepots.TryAdd(depotId, manifestIds)) _downloadedDepots[depotId].UnionWith(manifestIds);
+                }
+                _listRead = true;
+            }
+            catch (Exception ex) when (!throwWhenRefused && ex is (IOException or UnauthorizedAccessException))
+            {
+                LogListFailure($"Failed to read the list of downloaded games: {ex.Message.EscapeMarkup()}");
+            }
+            return _downloadedDepots;
+        }
+
+        private void LogListFailure(string message)
+        {
+            object reader = (object)PrefillRun.Current.Value ?? this;
+            if (_listFailureLogged.TryAdd(reader, reader)) _ansiConsole?.LogMarkupLine(message);
         }
 
         // Only a missing file means that nothing was downloaded. Any other error of the read is thrown, because an empty
@@ -61,7 +94,7 @@
                 // Logged below, like a file that holds only "null".
             }
             if (downloaded != null) return downloaded;
-            _ansiConsole?.LogMarkupLine($"The list of downloaded games is damaged and counts as empty: {_successPath.EscapeMarkup()}");
+            LogListFailure($"The list of downloaded games is damaged and counts as empty: {_successPath.EscapeMarkup()}");
             return new Dictionary<uint, HashSet<ulong>>();
         }
 
@@ -70,7 +103,8 @@
         {
             lock (_commit)
             {
-                var merged = _downloadedDepots.ToDictionary(pair => pair.Key, pair => new HashSet<ulong>(pair.Value));
+                Dictionary<uint, HashSet<ulong>> merged = ReadDownloadedDepots(throwWhenRefused: true)
+                    .ToDictionary(pair => pair.Key, pair => new HashSet<ulong>(pair.Value));
                 foreach (var depot in depots)
                 {
                     var depotId = depot.DepotId;
@@ -140,13 +174,14 @@
         {
             lock (_commit)
             {
+                Dictionary<uint, HashSet<ulong>> downloaded = ReadDownloadedDepots();
                 foreach (var (depotId, manifestId) in cachedDepots)
                 {
-                    if (!_downloadedDepots.ContainsKey(depotId))
+                    if (!downloaded.ContainsKey(depotId))
                     {
-                        _downloadedDepots.Add(depotId, new HashSet<ulong>());
+                        downloaded.Add(depotId, new HashSet<ulong>());
                     }
-                    _downloadedDepots[depotId].Add(manifestId);
+                    downloaded[depotId].Add(manifestId);
                 }
             }
         }
@@ -161,7 +196,7 @@
         {
             lock (_commit)
             {
-                var count = _downloadedDepots.Count;
+                int count = ReadDownloadedDepots().Count;
 
                 // Also clear the persisted file if it exists
                 if (File.Exists(_successPath))
@@ -377,7 +412,7 @@
         internal bool ManifestIsInSuccessfulHistory(uint depotId, ulong manifestId)
         {
             lock (_commit)
-                return _downloadedDepots.TryGetValue(depotId, out var manifests) && manifests.Contains(manifestId);
+                return ReadDownloadedDepots().TryGetValue(depotId, out var manifests) && manifests.Contains(manifestId);
         }
 
         private async Task<IncrementalDepotBaseline> RecoverHistoricalBaselineAsync(
@@ -385,7 +420,7 @@
         {
             ulong[] candidates;
             lock (_commit)
-                candidates = _downloadedDepots.GetValueOrDefault(depotId)?.OrderByDescending(id => id).ToArray()
+                candidates = ReadDownloadedDepots().GetValueOrDefault(depotId)?.OrderByDescending(id => id).ToArray()
                     ?? Array.Empty<ulong>();
             var current = currentDepots.FirstOrDefault(depot => depot.DepotId == depotId);
             if (current == null) return null;

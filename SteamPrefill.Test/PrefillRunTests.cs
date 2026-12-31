@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SteamPrefill.Api;
 using LancachePrefill.Common;
 using Xunit;
@@ -34,6 +35,97 @@ public sealed class PrefillRunTests
         }
         using var released = claims.TryClaim("other", new[] { "app:1" });
         Assert.NotNull(released);
+    }
+
+    // Canceled before the run waits for its requests, or while it does.
+    [Theory(Timeout = 60_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACanceledRunGivesUpOnItsRequestsAndReadsTheirLateErrorAsync(bool canceledBefore)
+    {
+        PrefillRun run = NewRun();
+        var lease = new CountedLease();
+        run.Hold(lease);
+        string failure = $"late-{Guid.NewGuid():N}";
+        var unobserved = new ConcurrentQueue<string>();
+        void Record(object? sender, UnobservedTaskExceptionEventArgs raised) => unobserved.Enqueue(raised.Exception.ToString());
+        using var cancellation = new CancellationTokenSource();
+        TaskScheduler.UnobservedTaskException += Record;
+        try
+        {
+            TaskCompletionSource request = TrackRequest(run);
+            if (canceledBefore)
+            {
+                await cancellation.CancelAsync();
+            }
+            Task release = run.ReleaseAsync(cancellation.Token);
+            if (!canceledBefore)
+            {
+                await cancellation.CancelAsync();
+            }
+            await release.WaitAsync(TimeSpan.FromSeconds(4));
+            Assert.Equal(1, lease.Released);
+
+            request.SetException(new InvalidOperationException(failure));
+            request = new TaskCompletionSource();
+            await run.CompleteAsync(cancellation.Token);
+            // The error of a task nobody read is raised when the task is collected.
+            for (int i = 0; i < 3; i++)
+            {
+                await Task.Delay(50);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= Record;
+        }
+
+        Assert.DoesNotContain(unobserved, error => error.Contains(failure, StringComparison.Ordinal));
+        Assert.Equal(1, lease.Released);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task ARunThatIsNotCanceledWaitsForItsRequestsAsync()
+    {
+        PrefillRun run = NewRun();
+        var lease = new CountedLease();
+        run.Hold(lease);
+        TaskCompletionSource request = TrackRequest(run);
+
+        Task release = run.ReleaseAsync();
+        // Longer than a canceled run waits.
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.False(release.IsCompleted, "the run did not wait for its request");
+        Assert.Equal(0, lease.Released);
+        request.SetResult();
+
+        await release.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, lease.Released);
+    }
+
+    private static PrefillRun NewRun()
+    {
+        PrefillProtocol protocol = PrefillProtocol.FromEnvironment(30);
+        RunOptions options = protocol.Capture(new RunOptions { AppIds = ["1"], MaxConcurrency = 1 });
+        return new PrefillRun(options, new RunProgress(Guid.NewGuid().ToString(), protocol.DaemonInstanceId, options), new RequestBudget(30), new ItemClaims());
+    }
+
+    private static TaskCompletionSource TrackRequest(PrefillRun run)
+    {
+        var request = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        run.Track(request.Task);
+        return request;
+    }
+
+    private sealed class CountedLease : IDisposable
+    {
+        private int _released;
+
+        public int Released => Volatile.Read(ref _released);
+
+        public void Dispose() => Interlocked.Increment(ref _released);
     }
 
     [Fact]

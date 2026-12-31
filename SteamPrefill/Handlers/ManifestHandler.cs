@@ -31,9 +31,10 @@ namespace SteamPrefill.Handlers
             // edge, not an account request, and on the chain it held up every account request behind it and, past the
             // chain's timeout, made the session refuse requests until the next sign-in.  SteamKit's client bounds it
             // instead: 60 s to the headers (Client.RequestTimeout, set in Steam3Session) and 60 s for the body
-            // (Client.ResponseBodyTimeout) when the reply has a Content-Length, so a canceled run's drain waits up to
-            // about 120 s for a call already sent; a reply without a Content-Length is read with no limit.  Losing the
-            // sign-in ends the wait at once, as a Steam failure that says nothing about the edge.
+            // (Client.ResponseBodyTimeout) when the reply has a Content-Length; a reply without one is read with no
+            // limit.  A canceled run does not wait for that: PrefillRun.ReleaseAsync gives up on a call already sent
+            // after a short time, and the call ends by itself.  Losing the sign-in ends the wait at once, as a Steam
+            // failure that says nothing about the edge.
             _downloadManifestAsync = (depot, manifestRequestCode, server, token) => UntilSignInLostAsync(
                 steam3Session.CdnClient.DownloadManifestAsync(
                     depot.DepotId,

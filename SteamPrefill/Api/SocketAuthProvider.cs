@@ -60,11 +60,22 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
         }
 
         _progress.OnLog(LogLevel.Debug, "Credential received via socket");
-        pending.TrySetResult(response);
-        return true;
+        // False once the question has run out.
+        return pending.TrySetResult(response);
     }
 
-    private async Task<string> RequestSecureCredentialAsync(string credentialType, string? email, CancellationToken cancellationToken)
+    /// <summary>
+    /// Raised with the time a question runs out when it is asked, because the sign-in must not end before that.
+    /// </summary>
+    internal event Action<DateTime>? QuestionAsked;
+
+    /// <summary>
+    /// Steam takes no more codes or passwords for a while. It says so with one of these two results.
+    /// </summary>
+    internal static bool IsTooManyAttempts(EResult result) =>
+        result is EResult.RateLimitExceeded or EResult.AccountLoginDeniedThrottle;
+
+    private async Task<string> RequestSecureCredentialAsync(string credentialType, string? email, string? reasonCode, CancellationToken cancellationToken)
     {
         await _credentialLock.WaitAsync(cancellationToken);
         try
@@ -74,8 +85,12 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
             _pendingCredential = pending;
 
             // Create secure challenge using existing encryption infrastructure
-            var challenge = SecureCredentialExchange.CreateChallenge(credentialType, email);
+            CredentialChallenge challenge = SecureCredentialExchange.CreateChallenge(credentialType, email, reasonCode);
             _currentChallengeId = challenge.ChallengeId;
+            // The wait ends at the time the question shows, so sending it counts too.
+            using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            limit.CancelAfter(challenge.ExpiresAt - DateTime.UtcNow);
+            QuestionAsked?.Invoke(challenge.ExpiresAt);
 
             _progress.OnLog(LogLevel.Info, $"Sending credential challenge via socket: {credentialType} (id: {challenge.ChallengeId})");
 
@@ -84,9 +99,7 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
             await _socketServer.BroadcastCredentialChallengeAsync(challengeEvent, cancellationToken);
 
             // Wait for credential with timeout
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
-            using var reg = linkedCts.Token.Register(() => pending.TrySetCanceled());
+            using CancellationTokenRegistration reg = limit.Token.Register(() => pending.TrySetCanceled());
 
             try
             {
@@ -106,7 +119,7 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
 
                 return credential;
             }
-            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 throw new AuthenticationException($"Timeout waiting for {credentialType} credential");
             }
@@ -154,21 +167,21 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
     }
 
     public Task<string> GetUsernameAsync(CancellationToken cancellationToken = default)
-        => RequestSecureCredentialAsync("username", null, cancellationToken);
+        => RequestSecureCredentialAsync("username", null, null, cancellationToken);
 
     public Task<string> GetPasswordAsync(CancellationToken cancellationToken = default)
-        => RequestSecureCredentialAsync("password", null, cancellationToken);
+        => RequestSecureCredentialAsync("password", null, null, cancellationToken);
 
     public Task<string> GetSteamGuardCodeAsync(string email, CancellationToken cancellationToken = default)
-        => RequestSecureCredentialAsync("steamguard", email, cancellationToken);
+        => RequestSecureCredentialAsync("steamguard", email, null, cancellationToken);
 
     public Task<string> GetTwoFactorCodeAsync(CancellationToken cancellationToken = default)
-        => RequestSecureCredentialAsync("2fa", null, cancellationToken);
+        => RequestSecureCredentialAsync("2fa", null, null, cancellationToken);
 
     public async Task GetDeviceConfirmationAsync(CancellationToken cancellationToken = default)
     {
         // Send a device-confirmation challenge to notify the client to check their Steam app
-        await RequestSecureCredentialAsync("device-confirmation", null, cancellationToken);
+        await RequestSecureCredentialAsync("device-confirmation", null, null, cancellationToken);
         // Steam also takes a code while it waits for the phone, so the client is asked for one beside the wait.
         _phoneApprovalCode?.Start();
     }
@@ -182,8 +195,8 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
 
     /// <summary>
     /// Asks the client for a code while Steam waits for the phone approval and hands it to the sign-in, asking again for
-    /// each code Steam refuses. Disposing it ends the ask and waits for it, so the credential lock it holds is free for
-    /// the next request.
+    /// each code Steam refuses, until Steam says that there were too many. Disposing it ends the ask and waits for it, so
+    /// the credential lock it holds is free for the next request.
     /// </summary>
     private sealed class PhoneApprovalCodeAsk(SocketAuthProvider auth, Func<string, Task> sendCode) : IDisposable
     {
@@ -213,6 +226,12 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
                         await sendCode(code);
                         return;
                     }
+                    catch (SteamKit2.Authentication.AuthenticationException refused) when (IsTooManyAttempts(refused.Result))
+                    {
+                        auth._progress.OnLog(LogLevel.Warning, "Steam takes no more codes for a while; only the approval on the phone is left");
+                        await auth.RequestSecureCredentialAsync("device-confirmation", null, "too-many-attempts", cancellationToken);
+                        return;
+                    }
                     catch (SteamKit2.Authentication.AuthenticationException)
                     {
                         auth._progress.OnLog(LogLevel.Info, "Steam did not accept the code typed during the phone approval; asking again");
@@ -228,7 +247,7 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
             catch (OperationCanceledException)
             {
             }
-            // The five-minute wait for the code ran out, or the code could not be decrypted (RequestSecureCredentialAsync),
+            // The time to answer the question ran out, or the code could not be decrypted (RequestSecureCredentialAsync),
             // or Steam failed the send's job: the phone approval goes on without a code.
             catch (Exception ex) when (ex is AuthenticationException or InvalidOperationException or SteamKit2.AsyncJobFailedException)
             {
@@ -255,7 +274,7 @@ public sealed class SocketAuthProvider : ISteamAuthProvider, IDisposable
     public Task<string> GetNewPasswordAsync(string message, CancellationToken cancellationToken = default)
     {
         _progress.OnLog(LogLevel.Warning, message);
-        return RequestSecureCredentialAsync("password", null, cancellationToken);
+        return RequestSecureCredentialAsync("password", null, null, cancellationToken);
     }
 
     /// <summary>

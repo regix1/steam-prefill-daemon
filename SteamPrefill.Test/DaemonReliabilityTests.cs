@@ -2724,7 +2724,11 @@ public sealed class DaemonReliabilityTests
     internal static async Task<Exception?> RunLoginWithLogonResultsAsync(Steam3Session session, bool disconnectAfterRefusal, params EResult[] results)
     {
         var store = (SteamPrefill.Settings.UserAccountStore)PrivateField(session, "_userAccountStore").GetValue(session)!;
-        store.AccessToken = StoredLoginTests.Token(30);
+        // A usable login stays, because a refusal is compared with the login in the file.
+        if (store.GetAccessTokenExpiryUtc() is not { } expiry || expiry < DateTime.UtcNow.AddDays(2))
+        {
+            store.AccessToken = StoredLoginTests.Token(30);
+        }
         var client = (SteamClient)PrivateField(session, "_steamClient").GetValue(session)!;
         AppSteamLeavesOutTests.SetConnected(client);
         FieldInfo loggedOnField = PrivateField(session, "_loggedOn");
@@ -3038,7 +3042,7 @@ public sealed class DaemonReliabilityTests
     internal static FieldInfo PrivateField(object target, string name) =>
         target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
 
-    private static void RaiseAuthenticationLost(SocketCommandInterface commands, SteamPrefillApi api, EResult? result)
+    internal static void RaiseAuthenticationLost(SocketCommandInterface commands, SteamPrefillApi api, EResult? result)
     {
         var generation = (long)PrivateField(commands, "_loginGeneration").GetValue(commands)!;
         typeof(SocketCommandInterface)
@@ -3174,7 +3178,7 @@ public sealed class DaemonReliabilityTests
         return server;
     }
 
-    private static async Task WriteRequestAsync(NetworkStream stream, CommandRequest request)
+    internal static async Task WriteRequestAsync(NetworkStream stream, CommandRequest request)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(request, DaemonSerializationContext.Default.CommandRequest);
         var prefix = new byte[sizeof(int)];
@@ -3214,7 +3218,7 @@ public sealed class DaemonReliabilityTests
             ?? throw new InvalidOperationException("The daemon sent an empty event.");
     }
 
-    private static async Task<byte[]> ReadFrameBytesAsync(NetworkStream stream)
+    internal static async Task<byte[]> ReadFrameBytesAsync(NetworkStream stream)
     {
         var prefix = new byte[sizeof(int)];
         await stream.ReadExactlyAsync(prefix);

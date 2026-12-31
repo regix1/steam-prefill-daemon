@@ -577,11 +577,88 @@ namespace SteamPrefill.Test
             Directory.CreateSymbolicLink(folder, folder);
             try
             {
-                IOException refused = Assert.ThrowsAny<IOException>(() => new DepotHandler(null!, null!, null!, Path.Combine(folder, "success.json")));
+                var console = new TestConsole();
+                console.Profile.Width = 1000;
+                var depots = new List<DepotInfo> { new DepotInfo(new KeyValue("101"), 100) { ManifestId = 1 } };
+                var handler = new DepotHandler(null!, null!, null!, Path.Combine(folder, "success.json"), ansiConsole: console);
+
+                Assert.False(handler.AppIsUpToDate(depots));
+                Assert.False(handler.AppIsUpToDate(depots));
+                Assert.Single(console.Lines, line => line.Contains(folder, StringComparison.Ordinal));
+
+                IOException refused = Assert.ThrowsAny<IOException>(() => { handler.MarkDownloadAsSuccessful(depots, null, null, "one"); });
                 Assert.False(refused is FileNotFoundException or DirectoryNotFoundException);
                 Assert.Contains(folder, refused.Message, StringComparison.Ordinal);
             }
             finally { File.Delete(folder); }
         }
+
+        // Only the list itself is a link here, so a handler that wrote a new list would replace the link.
+        [Fact]
+        public void UnreadableListOfDownloads_IsAddedToWhatTheManagerSentOnceItCanBeRead()
+        {
+            if (System.OperatingSystem.IsWindows()) return;
+
+            string directory = Directory.CreateTempSubdirectory("steam-unreadable-list-").FullName;
+            try
+            {
+                string path = Path.Combine(directory, "success.json");
+                File.WriteAllText(path + ".moved", "{\"101\":[1],\"102\":[2]}");
+                File.CreateSymbolicLink(path, path);
+                var handler = new DepotHandler(null!, null!, null!, path);
+
+                handler.SetCachedManifests(new[] { (101U, 5UL), (103U, 3UL) });
+
+                Assert.True(handler.AppIsUpToDate(new List<DepotInfo> { Depot(101, 5), Depot(103, 3) }));
+                Assert.False(handler.AppIsUpToDate(new List<DepotInfo> { Depot(102, 2) }));
+                Assert.ThrowsAny<IOException>(() => { handler.MarkDownloadAsSuccessful(new List<DepotInfo> { Depot(104, 4) }, null, null, "one"); });
+                Assert.NotNull(new FileInfo(path).LinkTarget);
+
+                File.Delete(path);
+                File.Move(path + ".moved", path);
+
+                var known = new List<DepotInfo> { Depot(101, 1), Depot(101, 5), Depot(102, 2), Depot(103, 3) };
+                Assert.True(handler.AppIsUpToDate(known));
+                Assert.True(handler.MarkDownloadAsSuccessful(new List<DepotInfo> { Depot(104, 4) }, null, null, "one"));
+                known.Add(Depot(104, 4));
+                Assert.True(new DepotHandler(null!, null!, null!, path).AppIsUpToDate(known));
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        [Fact]
+        public void ClearOfTheListOfDownloads_CountsTheFileAndNeverHidesAListItCouldNotDelete()
+        {
+            if (System.OperatingSystem.IsWindows()) return;
+
+            string directory = Directory.CreateTempSubdirectory("steam-cleared-list-").FullName;
+            try
+            {
+                string folder = Path.Combine(directory, "config");
+                string path = Path.Combine(folder, "success.json");
+                var baselines = new IncrementalBaselineStore(Path.Combine(directory, "incremental"));
+                Directory.CreateDirectory(folder);
+                File.WriteAllText(path, "{\"101\":[1],\"102\":[2]}");
+
+                Assert.Equal(2, new DepotHandler(null!, null!, null!, path, baselineStore: baselines).ClearCachedManifests());
+                Assert.False(File.Exists(path));
+
+                File.WriteAllText(path, "{\"101\":[1]}");
+                Directory.Move(folder, folder + ".moved");
+                Directory.CreateSymbolicLink(folder, folder);
+                var handler = new DepotHandler(null!, null!, null!, path, baselineStore: baselines);
+                handler.SetCachedManifests(new[] { (103U, 3UL) });
+                Assert.Equal(1, handler.ClearCachedManifests());
+                Assert.False(handler.AppIsUpToDate(new List<DepotInfo> { Depot(103, 3) }));
+                File.Delete(folder);
+                Directory.Move(folder + ".moved", folder);
+
+                Assert.True(handler.MarkDownloadAsSuccessful(new List<DepotInfo> { Depot(104, 4) }, null, null, "one"));
+                Assert.True(new DepotHandler(null!, null!, null!, path).AppIsUpToDate(new List<DepotInfo> { Depot(101, 1), Depot(104, 4) }));
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        private static DepotInfo Depot(uint depotId, ulong manifestId) => new(new KeyValue($"{depotId}"), 100) { ManifestId = manifestId };
     }
 }

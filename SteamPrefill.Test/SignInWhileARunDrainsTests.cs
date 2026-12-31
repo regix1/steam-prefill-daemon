@@ -40,8 +40,8 @@ public sealed class SignInWhileARunDrainsTests : IDisposable
         LogoutClearsStorageKeyTests.RestoreOrDelete(_keyPath, _keyFileExisted, _originalKeyContent);
     }
 
-    // A canceled run ends only when the manifest download it already sent is answered, so a new sign-in can arrive
-    // while the run still drains. Both commands that start a sign-in then have to say that a prefill is active.
+    // A canceled run still waits for the manifest download it already sent, so a new sign-in can arrive while the run
+    // drains. Both commands that start a sign-in then accept it, and the sign-in waits for the run.
     [Theory(Timeout = 60_000)]
     [InlineData("login", SteamAnswer.BeforeTheSignInIsLost)]
     [InlineData("login", SteamAnswer.BetweenTheLossAndTheNewSignIn)]
@@ -49,7 +49,7 @@ public sealed class SignInWhileARunDrainsTests : IDisposable
     [InlineData("provide-auto-login", SteamAnswer.BeforeTheSignInIsLost)]
     [InlineData("provide-auto-login", SteamAnswer.BetweenTheLossAndTheNewSignIn)]
     [InlineData("provide-auto-login", SteamAnswer.AfterTheNewSignIn)]
-    public async Task SignInAfterALostSession_NamesTheActivePrefillWhileItDrains(string command, SteamAnswer answer)
+    public async Task SignInAfterALostSession_IsAcceptedAlsoWhileThePrefillDrains(string command, SteamAnswer answer)
     {
         var codeAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var codeAnswer = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -97,10 +97,10 @@ public sealed class SignInWhileARunDrainsTests : IDisposable
             CommandRequest signIn = await SignInRequestAsync(harness.Commands, command);
             CommandResponse reply = await InvokeAsync(harness.Commands, signIn).WaitAsync(TimeSpan.FromSeconds(10));
 
-            string? expectedCode = answer == SteamAnswer.AfterTheNewSignIn ? "prefill-active" : null;
+            // The saved login is answered once its sign-in is over, and the canceled one before it ends that.
             Assert.True(
-                reply.ErrorCode == expectedCode && reply.Error != "The prefill daemon could not complete the request. Try again.",
-                $"{command} with Steam's answer {answer} replied success={reply.Success}, code '{reply.ErrorCode}', error '{reply.Error}'; expected code '{expectedCode}' and never the general text.");
+                reply.ErrorCode is null && reply.Error is null && (reply.Success || command == "provide-auto-login"),
+                $"{command} with Steam's answer {answer} replied success={reply.Success}, code '{reply.ErrorCode}', error '{reply.Error}'; expected neither a code nor an error.");
         }
         finally
         {

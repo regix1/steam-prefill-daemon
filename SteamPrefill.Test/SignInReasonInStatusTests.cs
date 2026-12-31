@@ -103,6 +103,42 @@ public sealed class SignInReasonInStatusTests : IDisposable
             $"the status answer after logout still names the earlier sign-in failure: {afterLogout.GetRawText()}");
     }
 
+    // The push can get lost, so the first status answer that says no sign-in runs has its text.
+    [Theory(Timeout = 60_000)]
+    [InlineData("login")]
+    [InlineData("logout")]
+    public async Task TheStatusAnswerHasTheTextOfTheFailedSignInUntilTheNextCommandAsync(string next)
+    {
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
+        var auth = (SocketAuthProvider)DaemonReliabilityTests.PrivateField(daemon.Commands, "_authProvider").GetValue(daemon.Commands)!;
+        await daemon.SendAsync("login").WaitAsync(ConnectedDaemon.Limit);
+        await daemon.AnswerAsync(await daemon.WaitForQuestionAsync(0), "typed-user");
+        await FailTheQuestionAsync(auth, new SteamKit2.Authentication.AuthenticationException("refused typed-user", EResult.InvalidPassword));
+
+        JsonElement failed = await daemon.WaitForStatusAsync(status => !ConnectedDaemon.Flag(status, "isLoggingIn"));
+        JsonElement pushed = await daemon.WaitForStateAsync(state => SavedLoginFileTests.Text(state, "errorCode") == "login-failed");
+        Assert.NotNull(SavedLoginFileTests.Text(pushed, "message"));
+        Assert.Equal(SavedLoginFileTests.Text(pushed, "message"), SavedLoginFileTests.Text(failed, "signInFailureMessage"));
+        Assert.DoesNotContain("typed-user", failed.GetRawText(), StringComparison.Ordinal);
+
+        ConnectedDaemon.AssertSuccess(await daemon.SendAsync(next).WaitAsync(ConnectedDaemon.Limit));
+        Assert.Null(SavedLoginFileTests.Text(await daemon.StatusAsync(), "signInFailureMessage"));
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task ACanceledSignInLeavesNoTextInTheStatusAnswerAsync()
+    {
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
+        await daemon.SendAsync("login").WaitAsync(ConnectedDaemon.Limit);
+        await daemon.WaitForQuestionAsync(0);
+
+        ConnectedDaemon.AssertSuccess(await daemon.SendAsync("cancel-login").WaitAsync(ConnectedDaemon.Limit));
+
+        JsonElement canceled = await daemon.StatusAsync();
+        Assert.False(ConnectedDaemon.Flag(canceled, "isLoggingIn"));
+        Assert.Null(SavedLoginFileTests.Text(canceled, "signInFailureMessage"));
+    }
+
     internal static Task LogInAsync(SocketCommandInterface commands) =>
         ConcurrentPrefillTests.InvokeAsync(commands, new CommandRequest { Id = "login", Type = "login" });
 

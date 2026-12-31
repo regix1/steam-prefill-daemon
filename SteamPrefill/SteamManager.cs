@@ -250,7 +250,7 @@
                 async (app, token) =>
                 {
                     try { await DownloadSingleAppAsync(app, downloadArgs, downloadHandler, token); }
-                    finally { if (run != null) await run.ReleaseAsync(); }
+                    finally { if (run != null) await run.ReleaseAsync(token); }
                 },
                 (app, e) =>
                 {
