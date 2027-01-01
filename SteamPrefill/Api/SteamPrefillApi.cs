@@ -166,7 +166,7 @@ public sealed class SteamPrefillApi : IDisposable
         ThrowIfDisposed();
 
         // Prefer in-memory cache for daemon mode reliability
-        if (_selectedAppsCache != null && _selectedAppsCache.Count > 0)
+        if (_selectedAppsCache != null)
         {
             _progress.OnLog(LogLevel.Info, $"GetSelectedApps: Returning {_selectedAppsCache.Count} cached apps");
             return _selectedAppsCache;
@@ -293,7 +293,15 @@ public sealed class SteamPrefillApi : IDisposable
             IsSelected = true
         }).ToList();
 
-        _steamManager!.SetAppsAsSelected(tuiApps);
+        try
+        {
+            _steamManager!.SetAppsAsSelected(tuiApps);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The choice is already in memory, so a Config folder that cannot be written must not refuse it.
+            _progress.OnLog(LogLevel.Warning, $"Failed to save the selected apps, so they are kept in memory only: {ex.Message}");
+        }
         _progress.OnLog(LogLevel.Info, $"Set {tuiApps.Count} apps for prefill (cached in memory)");
     }
 

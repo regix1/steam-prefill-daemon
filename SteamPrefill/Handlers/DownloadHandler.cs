@@ -359,19 +359,7 @@ namespace SteamPrefill.Handlers
             }
             finally
             {
-
-                //TODO In the scenario where a user still had all requests fail, potentially display a warning that there is an underlying issue
-                // A missing chunk is the same on every server, and so is a 403 that outlasted the token refresh or had
-                // no authorization to send, which is Steam refusing the depot to this account.  So only a failure that
-                // indicts this server drops it.
-                if (failedRequests.Any(e => CdnPool.IsServerFault(e.LastFailureReason)))
-                {
-                    await _cdnPool.DiscardConnectionAsync(cdnServer, CancellationToken.None);
-                }
-                else
-                {
-                    _cdnPool.ReturnConnection(cdnServer);
-                }
+                // Before the server is dropped, because a canceled drop throws and would skip a report behind it.
                 _progress.OnDownloadProgress(new DownloadProgressInfo
                 {
                     AppId = appId,
@@ -380,6 +368,19 @@ namespace SteamPrefill.Handlers
                     BytesDownloaded = PrefillRun.Current.Value?.Bytes(appId.ToString(System.Globalization.CultureInfo.InvariantCulture)) ?? Interlocked.Read(ref bytesDownloaded),
                     Elapsed = DateTime.UtcNow - startTime
                 });
+
+                //TODO In the scenario where a user still had all requests fail, potentially display a warning that there is an underlying issue
+                // A missing chunk is the same on every server, and so is a 403 that outlasted the token refresh or had
+                // no authorization to send, which is Steam refusing the depot to this account.  So only a failure that
+                // indicts this server drops it.
+                if (failedRequests.Any(e => CdnPool.IsServerFault(e.LastFailureReason)))
+                {
+                    await _cdnPool.DiscardConnectionAsync(cdnServer, cancellationToken);
+                }
+                else
+                {
+                    _cdnPool.ReturnConnection(cdnServer);
+                }
             }
 
             // Making sure the progress bar is always set to its max value, in-case some unexpected error leaves the progress bar showing as unfinished
