@@ -48,7 +48,11 @@ namespace SteamPrefill.Settings
         /// <summary>How long the daemon waits before each further try to save a login that is only in memory; the last one repeats.</summary>
         internal static readonly IReadOnlyList<TimeSpan> SaveRetryDelays =
         [
-            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(40), TimeSpan.FromMinutes(1)
+            TimeSpan.FromSeconds(5),
+            TimeSpan.FromSeconds(10),
+            TimeSpan.FromSeconds(20),
+            TimeSpan.FromSeconds(40),
+            TimeSpan.FromMinutes(1)
         ];
 
         // The one login the process keeps because the file could not take it: what the file held then (see ReadStore)
