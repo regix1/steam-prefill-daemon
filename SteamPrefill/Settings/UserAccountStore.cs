@@ -45,6 +45,12 @@ namespace SteamPrefill.Settings
         /// <summary>How long a save waits for another process that holds the lock file. Only a test sets it.</summary>
         internal static TimeSpan LoginFileLockWait { get; set; } = TimeSpan.FromSeconds(2);
 
+        /// <summary>How long the daemon waits before each further try to save a login that is only in memory; the last one repeats.</summary>
+        internal static readonly IReadOnlyList<TimeSpan> SaveRetryDelays =
+        [
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(40), TimeSpan.FromMinutes(1)
+        ];
+
         // The one login the process keeps because the file could not take it: what the file held then (see ReadStore)
         // and the account name in it, the login as the text for the file, and why it was not saved.  Without a login it
         // says that Steam refused the one the file still holds.  The daemon reads and changes it under its lifecycle lock.
@@ -407,7 +413,7 @@ namespace SteamPrefill.Settings
             string login = ToText();
             if (_loginInMemory is { } unsaved && unsaved.Login == login)
             {
-                SaveAgain(login, unsaved.Held);
+                SaveAgain(login, unsaved.Held, waitForLock: true);
                 return;
             }
 
@@ -426,22 +432,38 @@ namespace SteamPrefill.Settings
             }
         }
 
+        /// <summary>
+        /// Tries again to save the login that is only in memory, and returns true when this try saved it. The caller holds
+        /// the daemon's lifecycle lock.
+        /// </summary>
+        internal static bool SaveLoginInMemory(bool waitForLock)
+            => _loginInMemory is { Login: { } login } unsaved && SaveAgain(login, unsaved.Held, waitForLock);
+
         // Another process can have saved a login or signed out since the first try, and that counts more.
-        private static void SaveAgain(string login, string? held)
+        private static bool SaveAgain(string login, string? held, bool waitForLock)
         {
             try
             {
-                using FileStream lockFile = LockLoginFile(wait: true);
-                if (OwnerOnlyFile.Replace(AppConfig.AccountSettingsStorePath, TokenStorageEncryption.Encrypt(login),
+                using FileStream lockFile = LockLoginFile(waitForLock);
+                // Asked before the write too, so a login that may not be saved writes nothing each time.
+                if (!MayReplace(ReadStore(), held)
+                    || !OwnerOnlyFile.Replace(AppConfig.AccountSettingsStorePath, TokenStorageEncryption.Encrypt(login),
                         () => MayReplace(ReadStore(), held)))
                 {
-                    _loginInMemory = null;
+                    return false;
                 }
+                _loginInMemory = null;
+                return true;
             }
             catch (Exception ex)
             {
-                FileLogger.LogExceptionNoStackTrace(
-                    $"The Steam login could still not be saved to {AppConfig.AccountSettingsStorePath.EscapeMarkup()}", ex);
+                // The timer does not wait, and it would repeat the line with every try.
+                if (waitForLock)
+                {
+                    FileLogger.LogExceptionNoStackTrace(
+                        $"The Steam login could still not be saved to {AppConfig.AccountSettingsStorePath.EscapeMarkup()}", ex);
+                }
+                return false;
             }
         }
 

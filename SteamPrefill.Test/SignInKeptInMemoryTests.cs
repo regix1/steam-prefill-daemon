@@ -44,7 +44,7 @@ public sealed class SignInKeptInMemoryTests : IDisposable
 
         var answered = new TaskCompletionSource<EResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var steam = new SteamOnThisMachine { RefreshToken = _token, CheckLogonAsync = () => answered.Task };
-        await using (ConnectedDaemon daemon = await ConnectedDaemon.StartAsync())
+        await using (ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(new CacheStatusClock(DateTimeOffset.UtcNow)))
         {
             JsonElement signedIn = await SignInAsync(daemon, steam, answered, command, broken);
             JsonElement status = await daemon.StatusAsync();
@@ -61,6 +61,33 @@ public sealed class SignInKeptInMemoryTests : IDisposable
             Assert.False(File.Exists(AccountPath));
         }
 
+        UserAccountStore restarted = SharedLoginFolderTests.RestartedLogin();
+        Assert.Equal((Person, _token), (restarted.CurrentUsername, restarted.AccessToken));
+    }
+
+    // The place works again while the daemon runs on. Nobody signs in or stops it, and the status names the login no more.
+    [Theory(Timeout = 60_000)]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task TheWarningGoesOnceTheLoginIsSavedAsync(string command)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        var answered = new TaskCompletionSource<EResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var steam = new SteamOnThisMachine { RefreshToken = _token, CheckLogonAsync = () => answered.Task };
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(clock);
+        await SignInAsync(daemon, steam, answered, command, "folder");
+        JsonElement unsaved = await daemon.StatusAsync();
+        Assert.Equal("login-not-saved", SavedLoginFileTests.Text(unsaved, "loginSaveFailure"));
+
+        Repair();
+        clock.Advance(TimeSpan.FromSeconds(5));
+
+        JsonElement status = await daemon.StatusAsync();
+        Assert.True(ConnectedDaemon.Flag(status, "isLoggedIn"), status.GetRawText());
+        Assert.Null(SavedLoginFileTests.Text(status, "loginSaveFailure"));
+        Assert.Equal([_token], steam.Logons);
         UserAccountStore restarted = SharedLoginFolderTests.RestartedLogin();
         Assert.Equal((Person, _token), (restarted.CurrentUsername, restarted.AccessToken));
     }
@@ -99,7 +126,7 @@ public sealed class SignInKeptInMemoryTests : IDisposable
 
         var answered = new TaskCompletionSource<EResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var steam = new SteamOnThisMachine { RefreshToken = _token, CheckLogonAsync = () => answered.Task };
-        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(new CacheStatusClock(DateTimeOffset.UtcNow));
         await SignInAsync(daemon, steam, answered, "login", "folder");
         if (thereIsAPlace) { Repair(); }
         int asked = daemon.Questions.Length;
@@ -108,7 +135,7 @@ public sealed class SignInKeptInMemoryTests : IDisposable
         DaemonReliabilityTests.RaiseAuthenticationLost(daemon.Commands, signedIn, null);
         JsonElement dropped = await daemon.StatusAsync();
         Assert.False(ConnectedDaemon.Flag(dropped, "isLoggedIn"), dropped.GetRawText());
-        Assert.Null(SavedLoginFileTests.Text(dropped, "loginSaveFailure"));
+        Assert.Equal("login-not-saved", SavedLoginFileTests.Text(dropped, "loginSaveFailure"));
 
         _ = AnswerSavedLoginAsync(daemon.Commands, steam);
         ConnectedDaemon.AssertSuccess(await daemon.SendAsync("login").WaitAsync(ConnectedDaemon.Limit));
@@ -121,6 +148,43 @@ public sealed class SignInKeptInMemoryTests : IDisposable
         Repair();
         Assert.Equal(thereIsAPlace, File.Exists(AccountPath));
         Assert.Equal(thereIsAPlace ? _token : null, SharedLoginFolderTests.RestartedLogin().AccessToken);
+    }
+
+    // Steam turns the next sign-in down. Only some answers mean that it no longer accepts the login; after the others the
+    // daemon keeps the login in memory and says so in its message and in its status.
+    [Theory(Timeout = 60_000)]
+    [InlineData(EResult.RateLimitExceeded, true)]
+    [InlineData(EResult.Busy, true)]
+    [InlineData(EResult.Revoked, false)]
+    public async Task ATryThatSteamTurnsDownNamesTheLoginOnlyWhileItIsKeptAsync(EResult answer, bool kept)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        var answered = new TaskCompletionSource<EResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        EResult? turnedDown = null;
+        await using var steam = new SteamOnThisMachine
+        {
+            RefreshToken = _token,
+            CheckLogonAsync = () => turnedDown is { } result ? Task.FromResult(result) : answered.Task
+        };
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(new CacheStatusClock(DateTimeOffset.UtcNow));
+        await SignInAsync(daemon, steam, answered, "login", "folder");
+        DaemonReliabilityTests.PrivateField(_session!, "_isAuthenticated").SetValue(_session, false);
+        var signedIn = (SteamPrefillApi)DaemonReliabilityTests.PrivateField(daemon.Commands, "_api").GetValue(daemon.Commands)!;
+        DaemonReliabilityTests.RaiseAuthenticationLost(daemon.Commands, signedIn, null);
+        await ConcurrentPrefillTests.WaitUntilAsync(() => daemon.AuthStates.Length == 2);
+
+        turnedDown = answer;
+        _ = AnswerSavedLoginAsync(daemon.Commands, steam);
+        ConnectedDaemon.AssertSuccess(await daemon.SendAsync("login").WaitAsync(ConnectedDaemon.Limit));
+        await ConcurrentPrefillTests.WaitUntilAsync(() => daemon.AuthStates.Length == 3);
+        JsonElement status = await daemon.StatusAsync();
+
+        Assert.Equal("login-not-saved", SavedLoginFileTests.Text(daemon.AuthStates[1], "loginSaveFailure"));
+        Assert.Equal("login-failed", SavedLoginFileTests.Text(daemon.AuthStates[2], "errorCode"));
+        Assert.Equal(kept ? "login-not-saved" : null, SavedLoginFileTests.Text(daemon.AuthStates[2], "loginSaveFailure"));
+        Assert.False(ConnectedDaemon.Flag(status, "isLoggedIn"), status.GetRawText());
+        Assert.Equal(kept ? "login-not-saved" : null, SavedLoginFileTests.Text(status, "loginSaveFailure"));
     }
 
     // The file holds an earlier login. A refused key still allows the delete of the file, and a refused folder does not.
@@ -146,7 +210,7 @@ public sealed class SignInKeptInMemoryTests : IDisposable
 
         var answered = new TaskCompletionSource<EResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var steam = new SteamOnThisMachine { RefreshToken = _token, CheckLogonAsync = () => answered.Task };
-        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync();
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(new CacheStatusClock(DateTimeOffset.UtcNow));
         if (refused == "saved key") { Break(refused); }
         await SignInAsync(daemon, steam, answered, "provide-auto-login", refused == "saved key" ? null : refused);
         JsonElement status = await daemon.StatusAsync();
@@ -157,7 +221,8 @@ public sealed class SignInKeptInMemoryTests : IDisposable
         Assert.Equal(stays ? (inTheFile, earlier) : (null, null), (restarted.CurrentUsername, restarted.AccessToken));
     }
 
-    // Passes with the released daemon too: a person who cancels is not signed in, with or without a place for the login.
+    // Passes with the released daemon too: a person who cancels is not signed in, with or without a place for the login. The
+    // daemon can still name the login that Steam sent after the cancel. LANCache Manager ignores that after a cancel.
     [Fact(Timeout = 60_000)]
     public async Task ACancelStillEndsASignInWithoutAPlaceForItsLoginAsync()
     {
@@ -177,7 +242,6 @@ public sealed class SignInKeptInMemoryTests : IDisposable
 
         JsonElement status = await daemon.StatusAsync();
         Assert.False(ConnectedDaemon.Flag(status, "isLoggedIn"), status.GetRawText());
-        Assert.Null(SavedLoginFileTests.Text(status, "loginSaveFailure"));
         Assert.DoesNotContain(daemon.AuthStates, state => SavedLoginFileTests.Text(state, "state") == "logged-in");
     }
 

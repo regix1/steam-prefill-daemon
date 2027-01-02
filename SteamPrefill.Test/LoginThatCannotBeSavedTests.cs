@@ -53,7 +53,7 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
         string token = StoredLoginTests.Token(30);
         var logonAnswered = new TaskCompletionSource<EResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var steam = new SteamOnThisMachine { RefreshToken = token, CheckLogonAsync = () => logonAnswered.Task };
-        await using (ConnectedDaemon daemon = await ConnectedDaemon.StartAsync())
+        await using (ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(new CacheStatusClock(DateTimeOffset.UtcNow)))
         {
             _ = steam.AnswerNextSignIn(daemon.Commands);
             Task<JsonElement>? savedLogin = null;
@@ -93,11 +93,13 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
         Assert.Equal(token, RestartedLogin().AccessToken);
     }
 
-    // The login stays in memory for the next sign-in after a lost connection, and still the daemon is not signed in.
+    // The login stays in memory for the next sign-in after a lost connection or a log-off by Steam, and LANCache Manager
+    // must not replace the container then.
     [Theory(Timeout = 60_000)]
     [InlineData("the connection drops")]
+    [InlineData("Steam logs the account off")]
     [InlineData("logout")]
-    public async Task ADaemonThatIsNotSignedInNamesNoUnsavedLoginAsync(string ending)
+    public async Task ADaemonThatIsNotSignedInNamesTheLoginItStillKeepsAsync(string ending)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -121,13 +123,46 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
         else
         {
             DaemonReliabilityTests.PrivateField(session, "_isAuthenticated").SetValue(session, false);
-            DaemonReliabilityTests.RaiseAuthenticationLost(commands, api, null);
+            DaemonReliabilityTests.RaiseAuthenticationLost(
+                commands, api, ending == "the connection drops" ? null : EResult.LoggedInElsewhere);
         }
 
         StatusData status = await StatusAsync(commands);
         Assert.False(status.IsLoggedIn);
-        Assert.Null(status.LoginSaveFailure);
-        Assert.Equal(ending == "logout", UserAccountStore.LoginSaveFailure is null);
+        Assert.Equal(ending == "logout" ? null : "login-not-saved", status.LoginSaveFailure);
+    }
+
+    // The login in memory is past its date, so it is never sent, and Steam cannot refuse it. The daemon gives it up before
+    // it asks the person, and leaves the login alone that another container saved meanwhile.
+    [Theory(Timeout = 60_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ALoginPastItsDateIsNotNamedAnyMoreAsync(bool savedByTheOtherContainer)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        SignInUnsaved(Load(), User, StoredLoginTests.Token(-1));
+        string? saved = savedByTheOtherContainer ? StoredLoginTests.Token(30) : null;
+        if (saved != null)
+        {
+            WritePlainLogin("other-user", saved);
+        }
+        string? file = saved == null ? null : await File.ReadAllTextAsync(AccountPath);
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(new CacheStatusClock(DateTimeOffset.UtcNow));
+        Assert.Equal("login-not-saved", SavedLoginFileTests.Text(await daemon.StatusAsync(), "loginSaveFailure"));
+
+        ConnectedDaemon.AssertSuccess(await daemon.SendAsync("login").WaitAsync(ConnectedDaemon.Limit));
+        await daemon.WaitForQuestionAsync(0);
+        JsonElement status = await daemon.StatusAsync();
+        string? afterwards = File.Exists(AccountPath) ? await File.ReadAllTextAsync(AccountPath) : null;
+        ConnectedDaemon.AssertSuccess(await daemon.SendAsync("cancel-login").WaitAsync(ConnectedDaemon.Limit));
+
+        Assert.Null(SavedLoginFileTests.Text(status, "loginSaveFailure"));
+        Assert.Equal(file, afterwards);
+        Assert.Equal(saved, Load().AccessToken);
     }
 
     // The manager signs the container in again through a new session after the connection dropped.
@@ -507,6 +542,103 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
         Assert.InRange(stopping.Elapsed, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
         Assert.Null(UserAccountStore.LoginSaveFailure);
         Assert.Equal(token, RestartedLogin().AccessToken);
+    }
+
+    // A try that fails makes the wait for the next one longer. The daemon is neither stopped nor signed in again.
+    [Theory(Timeout = 60_000)]
+    [InlineData("folder")]
+    [InlineData("disk")]
+    [InlineData("key")]
+    public async Task AnUnsavedLoginIsSavedOnceItsPlaceWorksAgainAsync(string broken)
+    {
+        if (OperatingSystem.IsWindows() || (broken == "disk" && !FullDisk.CanBeFilled))
+        {
+            return;
+        }
+
+        string token = StoredLoginTests.Token(30);
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(clock);
+        UserAccountStore login = Load();
+        Break(broken);
+        login.SetCredentialsFromToken(User, token);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        string? afterAFailedTry = UserAccountStore.LoginSaveFailure;
+        Repair(broken);
+        Assert.Equal("login-not-saved", afterAFailedTry);
+
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.Equal("login-not-saved", UserAccountStore.LoginSaveFailure);
+        Assert.False(File.Exists(AccountPath), "the next try came too early");
+        clock.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.Null(UserAccountStore.LoginSaveFailure);
+        Assert.Equal(token, RestartedLogin().AccessToken);
+    }
+
+    // A status answer waits while a try runs, so a try ends at once when another container holds the lock file.
+    [Fact(Timeout = 60_000)]
+    public async Task TheTimerDoesNotWaitForTheLockFileAsync()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string token = StoredLoginTests.Token(30);
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(clock);
+        SignInUnsaved(Load(), User, token);
+        using (HoldLockFile())
+        {
+            Stopwatch tried = Stopwatch.StartNew();
+            clock.Advance(TimeSpan.FromSeconds(5));
+            Assert.True(tried.Elapsed < TimeSpan.FromSeconds(1), $"the try waited {tried.Elapsed}");
+            Assert.Equal("login-not-saved", UserAccountStore.LoginSaveFailure);
+            Assert.False(File.Exists(AccountPath), "the login was saved beside the held lock file");
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(10));
+
+        Assert.Null(UserAccountStore.LoginSaveFailure);
+        Assert.Equal(token, RestartedLogin().AccessToken);
+    }
+
+    // The folder works again each time, so only what happened meanwhile keeps the login out of the file.
+    [Theory(Timeout = 60_000)]
+    [InlineData("a log out")]
+    [InlineData("a login another container saved")]
+    [InlineData("the stop")]
+    public async Task TheTimerBringsNoOtherLoginBackAsync(string meanwhile)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string newer = StoredLoginTests.Token(30);
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(clock);
+        SignInUnsaved(Load(), User, StoredLoginTests.Token(30));
+        switch (meanwhile)
+        {
+            case "a log out":
+                ConnectedDaemon.AssertSuccess(await daemon.SendAsync("logout").WaitAsync(ConnectedDaemon.Limit));
+                break;
+            case "a login another container saved":
+                WritePlainLogin("other-user", newer);
+                break;
+            case "the stop":
+                RefuseFolder();
+                await daemon.Commands.StopAsync().WaitAsync(ConnectedDaemon.Limit);
+                OpenFolder();
+                break;
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromMinutes(2));
+
+        Assert.Equal(meanwhile == "a login another container saved" ? newer : null, RestartedLogin().AccessToken);
     }
 
     private static string LoginOf(Steam3Session session)

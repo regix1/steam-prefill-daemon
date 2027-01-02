@@ -371,8 +371,9 @@ namespace SteamPrefill.Api
         public string? SignInFailureMessage { get; init; }
 
         /// <summary>
-        /// login-not-saved while the login in use is only in memory, earlier-login-kept while the login file also still
-        /// holds an earlier login that can return after a restart. Null when it is saved and while not logged in.
+        /// login-not-saved while a login is only in memory, earlier-login-kept while the login file also still holds an
+        /// earlier login that can return after a restart. Also set while not logged in, because the next sign-in uses that
+        /// login. Null when it is saved, and once a log out, a refusal by Steam or its date ended it.
         /// </summary>
         public string? LoginSaveFailure { get; init; }
     }
@@ -543,10 +544,10 @@ namespace SteamPrefill.Api
     /// </summary>
     public class AuthStateEvent : SocketEvent<AuthStateData>
     {
-        public AuthStateEvent(string state, string? message = null, string? errorCode = null, string? reasonCode = null)
+        public AuthStateEvent(string state, string? message = null, string? errorCode = null, string? reasonCode = null, string? loginSaveFailure = null)
         {
             Type = "auth-state";
-            Data = new AuthStateData { State = state, Message = message, ErrorCode = errorCode, ReasonCode = reasonCode };
+            Data = new AuthStateData { State = state, Message = message, ErrorCode = errorCode, ReasonCode = reasonCode, LoginSaveFailure = loginSaveFailure };
         }
     }
 
@@ -559,6 +560,8 @@ namespace SteamPrefill.Api
         /// Why the sign-in failed: the saved login could not be read, Steam takes no more tries for a while, or a run still stopped.  With logged-in, why the login is not saved.  Null, and left out of the message, otherwise.
         /// </summary>
         public string? ReasonCode { get; init; }
+        /// <summary>The same as <see cref="StatusData.LoginSaveFailure"/>, at the moment of this message.</summary>
+        public string? LoginSaveFailure { get; init; }
     }
 
     public enum SocketServerMode

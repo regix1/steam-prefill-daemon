@@ -23,9 +23,9 @@ internal sealed class ConnectedDaemon : IAsyncDisposable
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _answers = new();
     private readonly ConcurrentQueue<JsonElement> _events = new();
 
-    private ConnectedDaemon(string? originalSecret)
+    private ConnectedDaemon(string? originalSecret, TimeProvider clock)
     {
-        Commands = new SocketCommandInterface(0);
+        Commands = new SocketCommandInterface(0, clock);
         _originalSecret = originalSecret;
     }
 
@@ -37,12 +37,12 @@ internal sealed class ConnectedDaemon : IAsyncDisposable
     /// <summary>The data of every question that arrived, in their order.</summary>
     public JsonElement[] Questions => EventsOf("credential-challenge");
 
-    public static async Task<ConnectedDaemon> StartAsync()
+    public static async Task<ConnectedDaemon> StartAsync(TimeProvider? clock = null)
     {
         // The daemon reads it when it is created, and a client would have to send it first.
         string? originalSecret = Environment.GetEnvironmentVariable("PREFILL_SOCKET_SECRET");
         Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", null);
-        var daemon = new ConnectedDaemon(originalSecret);
+        var daemon = new ConnectedDaemon(originalSecret, clock ?? TimeProvider.System);
         await daemon.Commands.StartAsync();
         await daemon.ConnectAsync(daemon._client);
         _ = daemon.ReadAsync();

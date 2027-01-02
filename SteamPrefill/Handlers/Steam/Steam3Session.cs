@@ -428,6 +428,13 @@ namespace SteamPrefill.Handlers.Steam
         private async Task ConfigureLoginDetailsAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // A login past its date is never sent, so Steam cannot refuse it. When it is only in memory, it is given up here:
+            // the daemon would otherwise go on naming it, and LANCache Manager would keep the container for it. Only the
+            // login of this account goes, never one that another process saved meanwhile.
+            if (UserAccountStore.LoginSaveFailure != null && !_userAccountStore.AccessTokenIsValid())
+            {
+                _userAccountStore.EraseRefusedLogin();
+            }
             // The console prompts take no token, so the waits for them end here.
             string username = await _userAccountStore.GetUsernameAsync(_ansiConsole, cancellationToken).WaitAsync(cancellationToken);
 

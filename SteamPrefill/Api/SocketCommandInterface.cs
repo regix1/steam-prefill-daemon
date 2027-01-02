@@ -46,6 +46,9 @@ public sealed class SocketCommandInterface : IDisposable
     // The text that was pushed with login-failed for that sign-in. Set and cleared with _signInFailure.
     private string? _signInFailureMessage;
 
+    private ITimer? _loginSaveTimer;
+    private int _failedSaves;
+
     // Auto-login challenge storage
     private readonly Dictionary<string, AutoLoginChallengeData> _pendingAutoLoginChallenges = new();
 
@@ -118,6 +121,14 @@ public sealed class SocketCommandInterface : IDisposable
 
         await _socketServer.StartAsync(cancellationToken);
 
+        Interlocked.Exchange(
+            ref _loginSaveTimer,
+            _clock.CreateTimer(
+                static state => ((SocketCommandInterface)state!).RetryUnsavedLogin(),
+                this,
+                UserAccountStore.SaveRetryDelays[0],
+                Timeout.InfiniteTimeSpan))?.Dispose();
+
         // Send initial status
         await BroadcastStatusAsync("awaiting-login", "Login required before other commands can be executed");
 
@@ -129,11 +140,15 @@ public sealed class SocketCommandInterface : IDisposable
     /// </summary>
     public async Task StopAsync()
     {
+        Interlocked.Exchange(ref _loginSaveTimer, null)?.Dispose();
+
         Task cancel = _cts.CancelAsync();
         // EndSessionAsync can block the calling thread during session disconnect, so start it on the pool.
         Task session = Task.Run(() => EndSessionAsync(false));
         Task server = Task.Run(_socketServer.StopAsync);
-        Task lastSave = Task.Run(SaveLoginInMemory);
+        // The last try for a login that could not be saved, which would end with the process. It waits for another
+        // container that holds the lock file for at most 2 of the 6 seconds of StopLimit.
+        Task lastSave = Task.Run(() => SaveLoginInMemory(waitForLock: true));
         bool timedOut = false;
         try
         {
@@ -154,13 +169,29 @@ public sealed class SocketCommandInterface : IDisposable
         }
     }
 
-    // The last try for a login that could not be saved, which would end with the process. It waits for another container
-    // that holds the lock file for at most 2 of the 6 seconds of StopLimit.
-    private void SaveLoginInMemory()
+    // Runs on the save timer and sets it again. While the login is saved it only looks, at the pace of the first delay, so
+    // a save that fails is tried again that soon. A status answer waits for _lifecycle, so a try never waits for another
+    // container that holds the lock file.
+    private void RetryUnsavedLogin()
     {
         lock (_lifecycle)
         {
-            if (UserAccountStore.LoginSaveFailure != null) UserAccountStore.LoadFromFile().Save();
+            SaveLoginInMemory(waitForLock: false);
+            _failedSaves = UserAccountStore.LoginSaveFailure != null ? _failedSaves + 1 : 0;
+        }
+
+        IReadOnlyList<TimeSpan> delays = UserAccountStore.SaveRetryDelays;
+        Volatile.Read(ref _loginSaveTimer)?.Change(delays[Math.Min(_failedSaves, delays.Count - 1)], Timeout.InfiniteTimeSpan);
+    }
+
+    private void SaveLoginInMemory(bool waitForLock)
+    {
+        lock (_lifecycle)
+        {
+            if (UserAccountStore.SaveLoginInMemory(waitForLock))
+            {
+                _progress.OnLog(LogLevel.Info, "Saved previously unsaved Steam login");
+            }
         }
     }
 
@@ -838,7 +869,7 @@ public sealed class SocketCommandInterface : IDisposable
                     ErrorCode = ready ? null : _signOutCode,
                     SignInFailure = _signInFailure,
                     SignInFailureMessage = _signInFailureMessage,
-                    LoginSaveFailure = ready ? UserAccountStore.LoginSaveFailure : null,
+                    LoginSaveFailure = UserAccountStore.LoginSaveFailure,
                     ProtocolVersion = PrefillProtocol.Version,
                     Features = [.. PrefillProtocol.Features, "cacheStatusAppIds", "cacheStatusV2", "prefillMode", "addressProbe", "phoneApprovalCode"],
                     DaemonInstanceId = _protocol.DaemonInstanceId,
@@ -1498,9 +1529,11 @@ public sealed class SocketCommandInterface : IDisposable
         }
     }
 
+    // Called under _lifecycle, and both values are read there, before the first await.
     private async Task PublishStatusAsync(Task previous, string status, string message, string? errorCode = null, string? reasonCode = null)
     {
         var generation = _loginGeneration;
+        string? loginSaveFailure = UserAccountStore.LoginSaveFailure;
         await Task.Yield();
         try { await previous; }
         catch (Exception ex) { FileLogger.LogException("Auth state publication failed", ex); }
@@ -1508,12 +1541,12 @@ public sealed class SocketCommandInterface : IDisposable
         {
             if (_cts.IsCancellationRequested || generation != _loginGeneration || (status == "logged-in") != _isLoggedIn) return;
         }
-        await BroadcastStatusAsync(status, message, errorCode, reasonCode);
+        await BroadcastStatusAsync(status, message, errorCode, reasonCode, loginSaveFailure);
     }
 
-    private async Task BroadcastStatusAsync(string status, string message, string? errorCode = null, string? reasonCode = null)
+    private async Task BroadcastStatusAsync(string status, string message, string? errorCode = null, string? reasonCode = null, string? loginSaveFailure = null)
     {
-        var statusEvent = new AuthStateEvent(status, message, errorCode, reasonCode);
+        var statusEvent = new AuthStateEvent(status, message, errorCode, reasonCode, loginSaveFailure);
         await _socketServer.BroadcastAuthStateAsync(statusEvent);
     }
 
@@ -1526,6 +1559,7 @@ public sealed class SocketCommandInterface : IDisposable
             _disposed = true;
         }
 
+        Interlocked.Exchange(ref _loginSaveTimer, null)?.Dispose();
         _cts.Cancel();
         EndSessionAsync(false).GetAwaiter().GetResult();
         _loginCts?.Dispose();
